@@ -1,0 +1,11 @@
+[{"tests": [
+ ["warmup", "Say hi.", 8],
+ ["q1", "Write a short story about a lighthouse keeper, about 300 words.", 900],
+ ["q2", "Explain how a refrigerator cools food in about 200 words.", 900],
+ ["q3", "Write a Python function that parses an ISO 8601 date without external libraries.", 900],
+ ["q4", "What are three differences between TCP and UDP? Be brief.", 900],
+ ["q5", "A train leaves at 14:20 and arrives at 17:05. How long is the trip? Show the steps.", 900],
+ ["q6", "Translate to French: The meeting was moved to Thursday because the room is being painted.", 900],
+ ["q7", "Write a SQL query returning the top 5 customers by total order amount, and explain it.", 900],
+ ["q8", "Give me a simple weekly workout plan for a beginner.", 900]
+]}]

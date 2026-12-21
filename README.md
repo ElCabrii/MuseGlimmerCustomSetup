@@ -10,6 +10,7 @@ Patched llama.cpp (CUDA backend, DFlash-2 drafter, sampler), launcher, benchmark
 | Same, memory +1000, power limit 400 W, desktop app closed | 157-159 tok/s, 23 ms/round (about 147 on text as hard as the row above) |
 
 Patched rows: 2026-12-21/22, 24 replies per run, 8k context. The stock rows come from an earlier, separate test. At 32k, replies through OpenCode were mostly 120-180 tok/s.
+All speed tests asked for low thinking effort (`reasoning_effort: low`). Without it the model thinks much longer and can use up the token limit before it answers.
 The CUDA changes keep perplexity: 6.781 vs 6.782, KL divergence 0.001247.
 
 ## Use

@@ -1,6 +1,6 @@
 """Chat API reliability, speed and time per reply. Usage: gtest2.py LABEL GRAMMAR|- SEEDS|edit [key=number ...request overrides]
 'edit' sends one long "change this file" request (3 seeds) instead of the 8 prompts. Replies go to logs/LABEL.jsonl."""
-import bisect, inspect, json, sys, time, urllib.error, urllib.request
+import bisect, inspect, json, os, sys, time, urllib.error, urllib.request
 D = r'C:\Users\gabde\AppData\Local\Temp\opencode\diag' + '\\'
 label, gpath, mode = sys.argv[1:4]
 extra = {k: float(v) for k, v in (x.split('=') for x in sys.argv[4:])}
@@ -10,7 +10,7 @@ if mode == 'edit':
     P = ['Rename the parameter `x` to `value` everywhere in this file and return the complete file.\n\n```python\n' + inspect.getsource(bisect) + '```']
 else:
     seeds = int(mode)
-    P = [t[1] for t in json.load(open(D + 'cfg6.json'))[0]['tests'][1:]]
+    P = [t[1] for t in json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cfg6.json')))[0]['tests'][1:]]
 ok = err = noans = cut = toks = acc = dr = 0; ms = wall = 0.0
 with open(D + f'logs\\{label}.jsonl', 'w', encoding='utf-8') as out:
     for seed in range(1, seeds + 1):

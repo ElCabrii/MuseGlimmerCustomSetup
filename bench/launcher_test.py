@@ -1,7 +1,7 @@
 """Checks the launcher's server without a grammar in the request: plain chats, a streamed chat, and a tool call."""
-import json, time, urllib.error, urllib.request
+import json, os, time, urllib.error, urllib.request
 U = 'http://127.0.0.1:8090/v1/chat/completions'
-P = [t[1] for t in json.load(open(r'C:\Users\gabde\AppData\Local\Temp\opencode\diag\cfg6.json'))[0]['tests'][1:]]
+P = [t[1] for t in json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cfg6.json')))[0]['tests'][1:]]
 def post(body):
     r = urllib.request.Request(U, json.dumps(body).encode(), {'Content-Type': 'application/json'})
     try:
