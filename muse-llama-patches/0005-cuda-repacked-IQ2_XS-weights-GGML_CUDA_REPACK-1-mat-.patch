@@ -1,0 +1,721 @@
+From 883bd17a46089b3a5b2bfe504c8bc5779b5d9e81 Mon Sep 17 00:00:00 2001
+From: ElCabrii <144121693+ElCabrii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:23:36 +0100
+Subject: [PATCH 5/7] cuda: repacked IQ2_XS weights (GGML_CUDA_REPACK=1),
+ mat-muls with the same src1 run as one kernel
+
+---
+ ggml/src/ggml-cuda/common.cuh   |   9 +
+ ggml/src/ggml-cuda/fusion.cu    |  36 +++
+ ggml/src/ggml-cuda/ggml-cuda.cu |  17 ++
+ ggml/src/ggml-cuda/mmq-few.cu   | 421 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-few.cuh  |   8 +
+ src/models/muse-glimmer.cpp     |  16 +-
+ tests/test-backend-ops.cpp      |  66 +++++
+ 7 files changed, 571 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index fc20a72..f498077 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -420,6 +420,13 @@ static bool ggml_cuda_is_aligned(const ggml_tensor * tensor, const size_t alignm
+            tensor->nb[3] % alignment == 0;
+ }
+ 
++// ggml_tensor::flags bit of weights in the layout of mul_mat_q_direct (mmq-few.cu). Only MUL_MAT can read them.
++static constexpr int32_t GGML_CUDA_TENSOR_FLAG_REPACKED = 1 << 30;
++
++static bool ggml_cuda_is_repacked(const ggml_tensor * t) {
++    return (t->flags & GGML_CUDA_TENSOR_FLAG_REPACKED) != 0;
++}
++
+ static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
+     return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+            t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
+@@ -1551,6 +1558,8 @@ struct ggml_backend_cuda_context {
+     // scratch of the stream few-row MMQ, see mul_mat_q_stream: a counter per row tile (zero between two mat-muls), then the partial sums
+     void * mmq_stream_buf = nullptr;
+ 
++    uint64_t repack_uid = 0; // the last graph that ggml_cuda_repack_weights looked at
++
+     ~ggml_backend_cuda_context();
+ 
+     cudaStream_t stream(int device, int stream) {
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 0961add..d37c6b4 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2647,7 +2647,43 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+ }
+ 
+ // try and fuse nodes and return the number of nodes to skip
++// neighboring mat-muls of repacked weights with the same src1 run as one kernel
++static int ggml_cuda_try_fuse_mul_mat_direct(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    ggml_tensor * nodes[MMQ_DIRECT_NMAT] = { cgraph->nodes[i] };
++    const ggml_tensor * src1 = nodes[0]->src[1];
++    int n    = 1;
++    int last = i;
++    for (int j = i + 1; j < cgraph->n_nodes && n < MMQ_DIRECT_NMAT; ++j) {
++        ggml_tensor * node = cgraph->nodes[j];
++        if (ggml_cuda_is_view_or_noop(node)) {
++            continue;
++        }
++        if (node->op != GGML_OP_MUL_MAT || node->src[1] != src1 || !ggml_cuda_is_repacked(node->src[0]) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++                ggml_cuda_tensors_overlap(node, src1)) {
++            break;
++        }
++        bool overlap = false;
++        for (int l = 0; l < n; ++l) {
++            overlap = overlap || ggml_cuda_tensors_overlap(node, nodes[l]);
++        }
++        if (overlap) {
++            break;
++        }
++        nodes[n++] = node;
++        last       = j;
++    }
++    if (n > 1) {
++        ggml_cuda_mul_mat_q_direct(*cuda_ctx, nodes, n);
++    }
++    return last - i;
++}
++
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    // no other fusion can read repacked weights
++    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && ggml_cuda_is_repacked(cgraph->nodes[i]->src[0])) {
++        return ggml_cuda_try_fuse_mul_mat_direct(cuda_ctx, cgraph, i);
++    }
++
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 97b24a3..29b7420 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1091,8 +1091,17 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+ }
+ 
++// repacked weights cannot be read back, and new data has to replace all of them
++static void ggml_cuda_overwrite_repacked(ggml_tensor * tensor, size_t offset, size_t size) {
++    if (ggml_cuda_is_repacked(tensor)) {
++        GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor) && "partial write to repacked weights");
++        tensor->flags &= ~GGML_CUDA_TENSOR_FLAG_REPACKED;
++    }
++}
++
+ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    ggml_cuda_overwrite_repacked(tensor, offset, size);
+ 
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+@@ -1101,6 +1110,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+ 
+ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
++    GGML_ASSERT(!ggml_cuda_is_repacked(tensor) && "repacked weights cannot be read back");
+ 
+     ggml_cuda_set_device(ctx->device);
+     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+@@ -2226,6 +2236,11 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
+ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
++    if (ggml_cuda_is_repacked(src0)) {
++        ggml_cuda_mul_mat_q_direct(ctx, &dst, 1);
++        return false;
++    }
++
+     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+         return false;
+     }
+@@ -3681,6 +3696,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ 
+     ggml_cuda_set_device(cuda_ctx->device);
+ 
++    ggml_cuda_repack_weights(*cuda_ctx, cgraph);
++
+     bool use_cuda_graph             = false;
+     bool cuda_graph_update_required = false;
+     const void * graph_key = nullptr;
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 9086575..7ecb0f1 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1317,6 +1317,296 @@ static __global__ void mul_mat_q_stream(
+ #endif // defined(CP_ASYNC_AVAILABLE)
+ }
+ 
++// Mat-mul with repacked IQ2_XS weights, with the work split of mul_mat_q_stream. The time of the few-row kernels is mostly the time of the load/store unit
++// and the DRAM reads of many short pieces of rows. Here every thread loads its part of a step from global memory straight into registers.
++// A step is 16 rows x 2 units of 256 values and takes the same 2368 bytes as in the ggml layout:
++//   2048 bytes of codes:  int4 [unit][row g / row g + 8][thread], word s/2 = idx(s) | signs(s) << 9 | signs(s + 1) << 16 | idx(s + 1) << 23
++//    256 bytes of scales: int4 [thread/2], the 8 scales of the thread's half of {unit 0 row g, unit 0 row g + 8, unit 1 row g, unit 1 row g + 8}
++//     64 bytes of d:      half4 [thread/4], in the same order
++// The steps of a row tile are contiguous, and so are the row tiles.
++static constexpr int MMQ_DIRECT_NUNITS  = 2;
++static constexpr int MMQ_DIRECT_STEP    = MMQ_FEW_NROWS*MMQ_DIRECT_NUNITS*sizeof(block_iq2_xs);
++static constexpr int MMQ_DIRECT_MAX_NCG = 2;
++static constexpr int MMQ_DIRECT_DIV     = 11; // value*scale (up to 43*31) = 11*P + R, two int8 values
++
++struct mmq_direct_tables {
++    uint32_t sel[512];   // grid index -> PRMT nibbles of 8 values
++    uint32_t sgn_a[256]; // bits 8 to 15 of a code word -> sign bits of the nibbles
++    uint32_t sgn_b[256]; // bits 16 to 23
++    int4     mul[256];   // scales of 2 sub-blocks -> bytes {P, R, P, R} of the 3 grid values. No byte is 0, so 0x01010100 - x negates all bytes of x.
++};
++
++struct mmq_direct_mat {
++    const char * x;
++    float      * dst;
++    int          stride_col_dst;
++    int          tile0; // the row tiles of the matrices are numbered one after the other, INT_MAX: no matrix
++};
++
++struct mmq_direct_args {
++    mmq_direct_mat mat[MMQ_DIRECT_NMAT];
++    const int4   * y;     // the first column group of this pass
++    int            ncg_y; // column groups per unit in y
++    int            ncols;
++    int            ntiles;
++    int            nsteps; // per row tile
++    unsigned int * count;
++    float4       * parts;
++};
++
++#if defined(CP_ASYNC_AVAILABLE)
++struct mmq_direct_x_frag {
++    int4 q[2][2];
++    int4 s;
++    int2 d;
++};
++
++static __device__ __forceinline__ void mmq_direct_load_x(mmq_direct_x_frag & f, const char * x) {
++    // not into L1, which holds src1
++    const int4 * q = (const int4 *) x + threadIdx.x;
++    f.q[0][0] = __ldcg(q);
++    f.q[0][1] = __ldcg(q + WARP_SIZE);
++    f.q[1][0] = __ldcg(q + 2*WARP_SIZE);
++    f.q[1][1] = __ldcg(q + 3*WARP_SIZE);
++    f.s       = __ldcg((const int4 *) (x + 2048) + threadIdx.x/2);
++    f.d       = __ldcg((const int2 *) (x + 2304) + threadIdx.x/4);
++}
++
++template <int ncg>
++static __device__ __forceinline__ void mmq_direct_vec_dot(
++        const mmq_direct_tables & T, const int4 (&q)[2], const int (&scales)[2], const int d01, const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
++    float sum_d[ncg][4] = {{0.0f}};
++#pragma unroll
++    for (int s2 = 0; s2 < 4; ++s2) {
++        uint32_t v[2][2]; // [sub-block][row]
++        int      p[2][2];
++        int      n[2][2];
++#pragma unroll
++        for (int r = 0; r < 2; ++r) {
++            const uint32_t w = s2 == 0 ? q[r].x : (s2 == 1 ? q[r].y : (s2 == 2 ? q[r].z : q[r].w));
++            v[0][r] = T.sel[w & 511] | T.sgn_a[__byte_perm(w, 0, 0x4441)];
++            v[1][r] = T.sel[w >> 23] | T.sgn_b[__byte_perm(w, 0, 0x4442)];
++            const int4 m = T.mul[__byte_perm(scales[r], 0, 0x4440 + s2)];
++            p[0][r] = m.x;
++            n[0][r] = m.y;
++            p[1][r] = m.z;
++            n[1][r] = m.w;
++        }
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            int lo[2][2], hi[2][2]; // [P / R][row]
++#pragma unroll
++            for (int r = 0; r < 2; ++r) {
++                const uint32_t v1 = v[j][r] >> 16;
++                const int      mp = 0x01010100 - p[j][r];
++                const int      mn = 0x01010100 - n[j][r];
++                lo[0][r] = __byte_perm(p[j][r], mp, v[j][r]);
++                hi[0][r] = __byte_perm(p[j][r], mp, v1);
++                lo[1][r] = __byte_perm(n[j][r], mn, v[j][r]);
++                hi[1][r] = __byte_perm(n[j][r], mn, v1);
++            }
++#pragma unroll
++            for (int c = 0; c < ncg; ++c) {
++                const int2 b = mmq_few_get_b(yf[c], 2*s2 + j);
++                const tile<16, 8, int> CP = mmq_few_mma(lo[0], hi[0], b);
++                const tile<16, 8, int> CR = mmq_few_mma(lo[1], hi[1], b);
++
++                const float2 dy = mmq_few_get_d<mmq_few_ds_layout(GGML_TYPE_IQ2_XS)>(yf[c], 2*s2 + j);
++                sum_d[c][0] += dy.x * float(MMQ_DIRECT_DIV*CP.x[0] + CR.x[0]);
++                sum_d[c][1] += dy.y * float(MMQ_DIRECT_DIV*CP.x[1] + CR.x[1]);
++                sum_d[c][2] += dy.x * float(MMQ_DIRECT_DIV*CP.x[2] + CR.x[2]);
++                sum_d[c][3] += dy.y * float(MMQ_DIRECT_DIV*CP.x[3] + CR.x[3]);
++            }
++        }
++    }
++    const half2 dh   = *(const half2 *) &d01;
++    const float d[2] = {0.125f*__low2float(dh), 0.125f*__high2float(dh)};
++    mmq_few_add_scaled(sum, d, sum_d);
++}
++#endif // defined(CP_ASYNC_AVAILABLE)
++
++template <int ncg>
++__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), MMQ_STREAM_BLOCKS)
++static __global__ void mul_mat_q_direct(const mmq_direct_args args) {
++#if defined(CP_ASYNC_AVAILABLE)
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    constexpr int nwarps    = MMQ_FEW_NWARPS;
++
++    __shared__ mmq_direct_tables T;
++#pragma unroll
++    for (int i = threadIdx.y*warp_size + threadIdx.x; i < 512; i += nwarps*warp_size) {
++        T.sel[i] = iq2xs_sel[i];
++    }
++#pragma unroll
++    for (int i = threadIdx.y*warp_size + threadIdx.x; i < 256; i += nwarps*warp_size) {
++        T.sgn_a[i] = iq2xs_sel[512 + (i >> 1)];
++        T.sgn_b[i] = iq2xs_sel[512 + (i & 127)];
++        int m[4] = {0, 0, 0, 0};
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const int scale = 2*((i >> 4*j) & 15) + 1;
++#pragma unroll
++            for (int v = 0; v < 3; ++v) {
++                const int prod = (v == 0 ? 8 : (v == 1 ? 25 : 43))*scale;
++                const int p    = max(1, (prod - 1)/MMQ_DIRECT_DIV); // the rest is 1 to 11, or -3 for 8*1
++                m[2*j + 0] |= p << 8*v;
++                m[2*j + 1] |= ((prod - MMQ_DIRECT_DIV*p) & 0xFF) << 8*v;
++            }
++        }
++        T.mul[i] = make_int4(m[0], m[1], m[2], m[3]);
++    }
++
++    const unsigned int nsteps = args.nsteps;
++    const unsigned int total  = args.ntiles*nsteps;
++    const unsigned int nw     = gridDim.x*nwarps;
++    const unsigned int w      = blockIdx.x*nwarps + threadIdx.y;
++    const unsigned int p0     = uint64_t(total)*w/nw;
++    const unsigned int p1     = uint64_t(total)*(w + 1)/nw;
++
++    auto matrix_of = [&](const int tile) {
++        mmq_direct_mat m = args.mat[0];
++#pragma unroll
++        for (int i = 1; i < MMQ_DIRECT_NMAT; ++i) {
++            if (tile >= args.mat[i].tile0) {
++                m = args.mat[i];
++            }
++        }
++        return m;
++    };
++    auto x_of = [&](const int tile) {
++        const mmq_direct_mat m = matrix_of(tile);
++        return m.x + int64_t(tile - m.tile0)*(nsteps*MMQ_DIRECT_STEP);
++    };
++    auto load_y = [&](mmq_few_y_frag (&yf)[ncg], const int iu) {
++#pragma unroll
++        for (int c = 0; c < ncg; ++c) {
++            mmq_few_load_y(yf[c], args.y + (iu*args.ncg_y + c)*MMQ_FEW_Q8_1_INT4);
++        }
++    };
++    auto store = [&](const int tile, const float (&sum)[ncg][4]) {
++        const mmq_direct_mat m = matrix_of(tile);
++        const int64_t stride   = m.stride_col_dst;
++        float * dst = m.dst + int64_t(tile - m.tile0)*MMQ_FEW_NROWS;
++#pragma unroll
++        for (int c = 0; c < ncg; ++c) {
++#pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                const int j = c*MMQ_FEW_NCOLS + ggml_cuda_mma::tile<16, 8, int>::get_j(l);
++                if (j < args.ncols) {
++                    dst[j*stride + ggml_cuda_mma::tile<16, 8, int>::get_i(l)] = sum[c][l];
++                }
++            }
++        }
++    };
++
++    int  tile  = p0/nsteps, st = p0 % nsteps; // current step
++    bool first = st == 0;                     // the sum starts with the first step of the row tile
++    const char * x = x_of(tile) + st*MMQ_DIRECT_STEP;
++
++    mmq_direct_x_frag cur, next;
++    mmq_direct_load_x(cur, x);
++    mmq_few_y_frag yf[MMQ_DIRECT_NUNITS][ncg];
++    load_y(yf[0], 2*st + 0);
++    load_y(yf[1], 2*st + 1);
++    __syncthreads(); // the tables
++
++    float sum[ncg][4] = {{0.0f}};
++    for (unsigned int p = p0; p < p1; ++p) {
++        const bool last = st + 1 == (int) nsteps;
++        const int  st1  = last ? 0 : st + 1;
++        if (p + 1 < p1) {
++            x = last ? x_of(tile + 1) : x + MMQ_DIRECT_STEP;
++            mmq_direct_load_x(next, x);
++        }
++        const int s0[2] = {cur.s.x, cur.s.y};
++        const int s1[2] = {cur.s.z, cur.s.w};
++        mmq_direct_vec_dot<ncg>(T, cur.q[0], s0, cur.d.x, yf[0], sum);
++        load_y(yf[0], 2*st1 + 0);
++        mmq_direct_vec_dot<ncg>(T, cur.q[1], s1, cur.d.y, yf[1], sum);
++        load_y(yf[1], 2*st1 + 1);
++        cur = next;
++
++        if (last || p + 1 == p1) {
++            if (first && last) {
++                store(tile, sum);
++            } else {
++                // see mul_mat_q_stream
++                const unsigned int w0 = ((uint64_t(tile)*nsteps + 1)*nw - 1)/total;
++                const unsigned int w1 = (uint64_t(tile + 1)*nsteps*nw - 1)/total;
++                float4 * part = args.parts + (2*w + first)*ncg*warp_size + threadIdx.x;
++#pragma unroll
++                for (int c = 0; c < ncg; ++c) {
++                    part[c*warp_size] = make_float4(sum[c][0], sum[c][1], sum[c][2], sum[c][3]);
++                }
++                ggml_cuda_syncwarp();
++                __threadfence();
++                int is_last = 0;
++                if (threadIdx.x == 0) {
++                    is_last = atomicAdd(args.count + tile, 1u) == w1 - w0;
++                    if (is_last) {
++                        args.count[tile] = 0; // for the next mat-mul
++                    }
++                }
++                is_last = __shfl_sync(0xFFFFFFFF, is_last, 0);
++                if (is_last) {
++                    __threadfence(); // pairs with the fences of the other warps
++#pragma unroll
++                    for (int l = 0; l < 4*ncg; ++l) {
++                        sum[l/4][l % 4] = 0.0f;
++                    }
++                    for (unsigned int v = w0; v <= w1; ++v) {
++#pragma unroll
++                        for (int c = 0; c < ncg; ++c) {
++                            const float4 other = __ldcg(args.parts + ((2*v + (v == w0))*ncg + c)*warp_size + threadIdx.x);
++                            sum[c][0] += other.x;
++                            sum[c][1] += other.y;
++                            sum[c][2] += other.z;
++                            sum[c][3] += other.w;
++                        }
++                    }
++                    store(tile, sum);
++                }
++            }
++#pragma unroll
++            for (int l = 0; l < 4*ncg; ++l) {
++                sum[l/4][l % 4] = 0.0f;
++            }
++            first = true;
++            tile++;
++        }
++        st = st1;
++    }
++#else
++    GGML_UNUSED(args);
++    NO_DEVICE_CODE;
++#endif // defined(CP_ASYNC_AVAILABLE)
++}
++
++// a block per step (x) and row tile (y), a thread per ggml block
++static __global__ void mmq_direct_repack(const char * src, char * dst, const int nunits, const int64_t row_size) {
++    const int u = threadIdx.x/16;
++    const int r = threadIdx.x/8 % 2;
++    const int g = threadIdx.x % 8;
++    const block_iq2_xs * bx = (const block_iq2_xs *) (src + (int64_t(blockIdx.y)*MMQ_FEW_NROWS + g + 8*r)*row_size) + 2*blockIdx.x + u;
++    char * b = dst + (int64_t(blockIdx.y)*(nunits/2) + blockIdx.x)*MMQ_DIRECT_STEP;
++    for (int t = 0; t < 4; ++t) {
++        uint32_t * words = (uint32_t *) (b + (2*u + r)*512 + (4*g + t)*16);
++        for (int s = 0; s < 8; s += 2) {
++            const uint32_t qa = bx->qs[4*s + t];
++            const uint32_t qb = bx->qs[4*(s + 1) + t];
++            words[s/2] = qa | (qb >> 9) << 16 | (qb & 511) << 23;
++        }
++    }
++    for (int h = 0; h < 2; ++h) {
++        uint32_t v = 0;
++        for (int s = 0; s < 8; ++s) {
++            v |= uint32_t((bx->scales[s] >> 4*h) & 15) << 4*s;
++        }
++        ((uint32_t *) (b + 2048 + (2*g + h)*16))[2*u + r] = v;
++    }
++    ((uint16_t *) (b + 2304 + 8*g))[2*u + r] = *(const uint16_t *) &bx->d;
++}
++
+ // RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
+ //   A = src1, B = src0, C = A @ B.
+ //   A and B: lane l holds the column resp. row l%16, the values [16k, 16k + 16) on RDNA3 and [8*(l/16), 8*(l/16) + 8) on RDNA4.
+@@ -1915,6 +2205,137 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
+     return ggml_cuda_mmq_get_prec_src1(type, prec_requested == GGML_PREC_UNDEFINED ? GGML_PREC_Q8 : prec_requested, cc) == GGML_PREC_Q4;
+ }
+ 
++static bool mmq_direct_src0_supported(const ggml_tensor * src0) {
++    return src0->type == GGML_TYPE_IQ2_XS && !src0->view_src && src0->ne[2] == 1 && src0->ne[3] == 1 && ggml_is_contiguous(src0) &&
++        src0->ne[0] % (MMQ_DIRECT_NUNITS*QK_K) == 0 && src0->ne[0] >= 8*QK_K && src0->ne[1] % MMQ_FEW_NROWS == 0 && src0->ne[1] >= 4*MMQ_FEW_NROWS &&
++        src0->ne[1] <= int64_t(MMQ_STREAM_NTILES/MMQ_DIRECT_NMAT)*MMQ_FEW_NROWS && mmq_few_is_constant(src0) &&
++        (uintptr_t) src0->data % 16 == 0; // the rows do not need to be aligned, a repacked row tile always is
++}
++
++static bool mmq_direct_src1_supported(const ggml_tensor * src1) {
++    return (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && ggml_is_contiguous(src1) && ggml_cuda_is_aligned(src1, 16);
++}
++
++static bool mmq_direct_use_supported(const ggml_tensor * node) {
++    return node->op == GGML_OP_MUL_MAT && node->type == GGML_TYPE_F32 && mmq_direct_src1_supported(node->src[1]) && !ggml_get_src_scale(node, 0);
++}
++
++void ggml_cuda_repack_weights(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
++    static const bool enabled = getenv("GGML_CUDA_REPACK") && atoi(getenv("GGML_CUDA_REPACK")) != 0;
++    if (!enabled || !ctx.mmq_stream_buf || (cgraph->uid != 0 && cgraph->uid == ctx.repack_uid)) {
++        return;
++    }
++    ctx.repack_uid = cgraph->uid;
++
++    std::vector<ggml_tensor *> todo;
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
++            ggml_tensor * src = node->src[j];
++            if (!src) {
++                continue;
++            }
++            const bool use_ok = j == 0 && mmq_direct_use_supported(node);
++            if (ggml_cuda_is_repacked(src) && !use_ok) {
++                GGML_ABORT("%s: %s (%s) cannot read the repacked weights %s, run without GGML_CUDA_REPACK\n", __func__, node->name, ggml_op_name(node->op), src->name);
++            }
++            if (use_ok && !ggml_cuda_is_repacked(src) && mmq_direct_src0_supported(src) && std::find(todo.begin(), todo.end(), src) == todo.end()) {
++                todo.push_back(src);
++            }
++        }
++    }
++    // weights that this graph also uses in another way stay as they are
++    for (int i = 0; i < cgraph->n_nodes && !todo.empty(); ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
++            if (node->src[j] && !(j == 0 && mmq_direct_use_supported(node))) {
++                todo.erase(std::remove(todo.begin(), todo.end(), node->src[j]), todo.end());
++            }
++        }
++    }
++    if (todo.empty()) {
++        return;
++    }
++
++    cudaStream_t stream = ctx.stream();
++    const size_t tmp_size = 8*1024*1024;
++    char * tmp = nullptr;
++    CUDA_CHECK(cudaMalloc(&tmp, tmp_size));
++    size_t nbytes = 0;
++    for (ggml_tensor * t : todo) {
++        const int     nunits    = t->ne[0]/QK_K;
++        const int64_t ntiles    = t->ne[1]/MMQ_FEW_NROWS;
++        const int64_t tile_size = t->nb[1]*MMQ_FEW_NROWS;
++        const int64_t nchunk    = std::min<int64_t>(tmp_size/tile_size, 65535);
++        GGML_ASSERT(nchunk > 0);
++        for (int64_t i = 0; i < ntiles; i += nchunk) {
++            const int64_t n = std::min(nchunk, ntiles - i);
++            char * x = (char *) t->data + i*tile_size;
++            CUDA_CHECK(cudaMemcpyAsync(tmp, x, n*tile_size, cudaMemcpyDeviceToDevice, stream));
++            mmq_direct_repack<<<dim3(nunits/2, n), 32, 0, stream>>>(tmp, x, nunits, t->nb[1]);
++        }
++        t->flags |= GGML_CUDA_TENSOR_FLAG_REPACKED;
++        nbytes   += ggml_nbytes(t);
++    }
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    CUDA_CHECK(cudaFree(tmp));
++    GGML_LOG_INFO("%s: repacked %zu weights, %.1f MiB\n", __func__, todo.size(), nbytes/1024.0/1024.0);
++}
++
++void ggml_cuda_mul_mat_q_direct(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
++    const ggml_tensor * src1 = nodes[0]->src[1];
++    const int64_t k      = src1->ne[0];
++    const int     nunits = k/QK_K;
++    const int     ncols  = ggml_nrows(src1);
++    const int     ncg    = mmq_few_ncg(ncols);
++    GGML_ASSERT(n >= 1 && n <= MMQ_DIRECT_NMAT);
++    GGML_ASSERT(ctx.mmq_stream_buf && ctx.curr_stream_no == 0);
++    GGML_ASSERT(mmq_direct_src1_supported(src1));
++
++    mmq_direct_args args = {};
++    int ntiles = 0;
++    for (int i = 0; i < MMQ_DIRECT_NMAT; ++i) {
++        args.mat[i].tile0 = i < n ? ntiles : INT_MAX;
++        if (i < n) {
++            const ggml_tensor * src0 = nodes[i]->src[0];
++            GGML_ASSERT(ggml_cuda_is_repacked(src0) && src0->ne[0] == k && nodes[i]->src[1] == src1);
++            GGML_ASSERT(nodes[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(nodes[i]));
++            args.mat[i].x              = (const char *) src0->data;
++            args.mat[i].stride_col_dst = src0->ne[1];
++            ntiles += src0->ne[1]/MMQ_FEW_NROWS;
++        }
++    }
++    args.ntiles = ntiles;
++    args.nsteps = nunits/MMQ_DIRECT_NUNITS;
++    args.ncg_y  = ncg;
++    args.count  = (unsigned int *) ctx.mmq_stream_buf;
++    args.parts  = (float4 *) ((unsigned int *) ctx.mmq_stream_buf + MMQ_STREAM_NTILES);
++
++    cudaStream_t stream = ctx.stream();
++    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(nunits)*ncg*MMQ_FEW_Q8_1_INT4);
++    const int64_t stride = src1->nb[1]/src1->nb[0];
++    quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(GGML_TYPE_IQ2_XS), mmq_few_order_of(GGML_TYPE_IQ2_XS),
++        k, stride, stride*ncols, stride*ncols, ncols, 1, 1, stream);
++
++    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
++    const dim3 block_nums(std::max<int64_t>(1, std::min<int64_t>(nsm*MMQ_STREAM_BLOCKS, int64_t(ntiles)*args.nsteps/MMQ_FEW_NWARPS)), 1, 1);
++    const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
++    for (int col0 = 0; col0 < ncols; col0 += MMQ_DIRECT_MAX_NCG*MMQ_FEW_NCOLS) {
++        args.y     = src1_q.get() + (col0/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
++        args.ncols = std::min(ncols - col0, MMQ_DIRECT_MAX_NCG*MMQ_FEW_NCOLS);
++        for (int i = 0; i < n; ++i) {
++            args.mat[i].dst = (float *) nodes[i]->data + int64_t(col0)*args.mat[i].stride_col_dst;
++        }
++        if (args.ncols > MMQ_FEW_NCOLS) {
++            mul_mat_q_direct<2><<<block_nums, block_dims, 0, stream>>>(args);
++        } else {
++            mul_mat_q_direct<1><<<block_nums, block_dims, 0, stream>>>(args);
++        }
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+     GGML_TENSOR_BINARY_OP_LOCALS;
+diff --git a/ggml/src/ggml-cuda/mmq-few.cuh b/ggml/src/ggml-cuda/mmq-few.cuh
+index 84e72bc..f905aa6 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cuh
++++ b/ggml/src/ggml-cuda/mmq-few.cuh
+@@ -3,6 +3,14 @@
+ #include "common.cuh"
+ 
+ // ids != nullptr: MUL_MAT_ID. dst is the MUL_MAT or MUL_MAT_ID node, it holds the src1 precision requested by the graph.
++// Env GGML_CUDA_REPACK=1: brings the IQ2_XS weights of the mat-muls of the graph into the layout of ggml_cuda_mul_mat_q_direct, in place.
++// Not during the capture of a CUDA graph.
++void ggml_cuda_repack_weights(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
++
++// n (up to MMQ_DIRECT_NMAT) MUL_MAT nodes with repacked src0 and the same src1 and src0->ne[0]
++static constexpr int MMQ_DIRECT_NMAT = 4;
++void ggml_cuda_mul_mat_q_direct(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n);
++
+ // bytes of ggml_backend_cuda_context::mmq_stream_buf, which has to be zero at the start (0: not used on this device)
+ size_t ggml_cuda_mmq_stream_buf_size(int device);
+ 
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index 88311ad..ed2a951 100644
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -93,6 +93,16 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+                     n_embd_head, n_head, n_head_kv, il);
+ 
++            // the gate has the same input as Q, K and V. Next to each other in the graph, a backend can compute them at once
++            ggml_tensor * gate = nullptr;
++            if (il < n_layer - 1 || !inp_out_ids) {
++                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
++                cb(gate, "attn_gate_proj", il);
++                for (ggml_tensor * t : { Qcur, Kcur, gate, Vcur }) {
++                    ggml_build_forward_expand(gf, t);
++                }
++            }
++
+             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
+             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
+             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
+@@ -119,8 +129,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+             }
+ 
+             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
+-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+-            cb(gate, "attn_gate_proj", il);
++            if (!gate) {
++                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
++                cb(gate, "attn_gate_proj", il);
++            }
+ 
+             gate = ggml_sigmoid(ctx0, gate);
+             cb(gate, "attn_gate_sig", il);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 9fb47bf..a287cc3 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -7310,6 +7310,60 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
+     }
+ };
+ 
++// Neighboring mat-muls of weights with the same src1 (Q, K and a gate, or the up and gate of an FFN). A backend can run them as one.
++struct test_mul_mat_group : public test_case {
++    const ggml_type type_a;
++    const std::array<int64_t, 4> m; // rows of each matrix, 0: no matrix
++    const int64_t n;
++    const int64_t k;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MUL_MAT_GROUP";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR4(type_a, m, n, k);
++    }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    bool use_weight_context() override { return true; }
++
++    test_mul_mat_group(ggml_type type_a, std::array<int64_t, 4> m, int64_t n, int64_t k) : type_a(type_a), m(m), n(n), k(k) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        return build_graph(ctx, ctx);
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
++        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
++        ggml_set_name(b, "b");
++        std::vector<ggml_tensor *> mm;
++        for (int i = 0; i < 4 && m[i] > 0; ++i) {
++            ggml_tensor * a = ggml_new_tensor_2d(ctx_weights, type_a, k, m[i]);
++            ggml_format_name(a, "a%d", i);
++            ggml_tensor * cur = ggml_mul_mat(ctx, a, b);
++            if (m[i] % 64 == 0) {
++                // Q and K are split into heads
++                cur = ggml_reshape_2d(ctx, ggml_reshape_3d(ctx, cur, 64, m[i]/64, n), m[i], n);
++            }
++            mm.push_back(cur);
++        }
++        // the sources are visited from left to right, so this puts all mat-muls before the first concat
++        ggml_tensor * out = mm.back();
++        for (int i = (int) mm.size() - 2; i >= 0; --i) {
++            out = ggml_concat(ctx, mm[i], out, 0);
++        }
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = false) {
+ 
+     std::random_device rd;
+@@ -14775,6 +14829,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // CUDA with repacked weights (GGML_CUDA_REPACK=1): one kernel for 1 to 64 columns. The matrices with 1023 rows are not repacked.
++    for (const auto & mk : std::vector<std::array<int64_t, 2>>{ {64, 2048}, {1023, 4096}, {1664, 6656}, {6656, 4608}, {6656, 19968}, {19968, 6656} }) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ2_XS, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
++    }
++    for (int n : { 1, 2, 5, 8, 9, 16, 17, 64 }) {
++        test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_IQ2_XS, {64,    64,  64,   64},   n, 4096));
++        test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_IQ2_XS, {64,    80,  1664, 4096}, n, 2048));
++        test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_IQ2_XS, {256,   1023, 256, 64},   n, 4096));
++        test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_IQ2_XS, {4096,  256, 4096, 0},    n, 6656));
++    }
++    test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_IQ2_XS, {19968, 19968, 0, 0}, 5, 6656));
++
+     // The SYCL backend picks between one and two output rows per subgroup by row count when there
+     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
+     // sides of that boundary, including an odd row count above it for the row-pair tail.
+-- 
+2.56.1.windows.2
+

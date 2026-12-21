@@ -1,0 +1,813 @@
+From e4eb98b5b059a58013a03cc83cefa46e2e0b6335 Mon Sep 17 00:00:00 2001
+From: ElCabrii <144121693+ElCabrii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:37:27 +0100
+Subject: [PATCH 4/7] stream few-row MMQ, cheaper sampler clone, dflash2
+ selector gathers on the GPU, round timers
+
+---
+ common/sampling.cpp                   |  42 ++-
+ common/sampling.h                     |   3 +
+ common/speculative.cpp                |   4 +
+ ggml/src/ggml-cuda/common.cuh         |   3 +
+ ggml/src/ggml-cuda/ggml-cuda.cu       |   9 +
+ ggml/src/ggml-cuda/mmq-few-tables.cuh |  84 ++++++
+ ggml/src/ggml-cuda/mmq-few.cu         | 353 ++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-few.cuh        |   3 +
+ src/llama-context.cpp                 |  32 ++-
+ src/llama-context.h                   |   6 +-
+ src/models/dflash2.cpp                |   5 +
+ tests/test-backend-ops.cpp            |  14 +
+ 12 files changed, 550 insertions(+), 8 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd9..cc85c0c 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -523,15 +523,50 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
+     gsmpl->reset();
+ }
+ 
++void common_round_prof(const char * name) {
++    static const int n_print = getenv("LLAMA_ROUND_PROF") ? atoi(getenv("LLAMA_ROUND_PROF")) : 0;
++    if (n_print <= 0) {
++        return;
++    }
++    static std::vector<std::pair<std::string, int64_t>> stages;
++    static int64_t t_last  = 0;
++    static int     n_round = 0;
++
++    const int64_t t = ggml_time_us();
++    if (t_last) {
++        auto it = std::find_if(stages.begin(), stages.end(), [&](const auto & s) { return s.first == name; });
++        if (it == stages.end()) {
++            it = stages.insert(stages.end(), { name, 0 });
++        }
++        it->second += t - t_last;
++    }
++    if (strcmp(name, "draft") == 0 && ++n_round == n_print) {
++        int64_t sum = 0;
++        fprintf(stderr, "[round]");
++        for (auto & s : stages) {
++            fprintf(stderr, " %s %.2f", s.first.c_str(), 1e-3*s.second/n_round);
++            sum += s.second;
++            s.second = 0;
++        }
++        fprintf(stderr, " | total %.2f ms\n", 1e-3*sum/n_round);
++        fflush(stderr);
++        n_round = 0;
++    }
++    t_last = ggml_time_us();
++}
++
+ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
++    common_round_prof("gap");
++    struct prof_end { ~prof_end() { common_round_prof("clone"); } } prof_end;
+     return new common_sampler {
+         /* .params  = */ gsmpl->params,
+         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+         /* .prev    = */ gsmpl->prev,
+-        /* .cur     = */ gsmpl->cur,
+-        /* .cur_p   = */ gsmpl->cur_p,
++        // the candidates are refilled by set_logits, and copying n_vocab of them for every speculative round is slow
++        /* .cur     = */ {},
++        /* .cur_p   = */ { nullptr, 0, -1, false },
+         /* .rng     = */ gsmpl->rng,
+     };
+ }
+@@ -745,6 +780,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
+ 
++    common_round_prof("gap");
++    struct prof_end { ~prof_end() { common_round_prof("sample"); } } prof_end;
++
+     std::vector<llama_token> result;
+     result.reserve(idxs.size());
+ 
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27..1d5a2e5 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -47,6 +47,9 @@ void common_sampler_free(struct common_sampler * gsmpl);
+ void                    common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated);
+ void                    common_sampler_reset (struct common_sampler * gsmpl);
+ struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
++
++// dev timing: the time since the last call goes to the stage `name`, env LLAMA_ROUND_PROF=N prints the averages of every N rounds ("draft" ends one)
++void common_round_prof(const char * name);
+ void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
+ 
+ // arguments can be nullptr to skip printing
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 981637e..cafc446 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3692,9 +3692,11 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+         return result;
+     }
+ 
++    common_round_prof("target");
+     for (auto & impl : spec->impls) {
+         result = result && impl->process(batch);
+     }
++    common_round_prof("process");
+ 
+     return result;
+ }
+@@ -3722,12 +3724,14 @@ void common_speculative_draft(common_speculative * spec) {
+         }
+     }
+ 
++    common_round_prof("server");
+     for (auto & impl : spec->impls) {
+         {
+             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+             impl->draft(dparams);
+             impl->n_call_draft++;
+         }
++        common_round_prof("draft");
+ 
+         int n_drafting = 0;
+ 
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index af12abe..fc20a72 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1548,6 +1548,9 @@ struct ggml_backend_cuda_context {
+     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+     std::unique_ptr<ggml_cuda_internal_async> internal_async;
+ 
++    // scratch of the stream few-row MMQ, see mul_mat_q_stream: a counter per row tile (zero between two mat-muls), then the partial sums
++    void * mmq_stream_buf = nullptr;
++
+     ~ggml_backend_cuda_context();
+ 
+     cudaStream_t stream(int device, int stream) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f2d7b3d..97b24a3 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1006,6 +1006,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
++    if (mmq_stream_buf != nullptr) {
++        CUDA_CHECK(cudaFree(mmq_stream_buf));
++    }
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+             if (streams[i][j] != nullptr) {
+@@ -5115,6 +5118,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+         return nullptr;
+     }
+ 
++    if (const size_t size = ggml_cuda_mmq_stream_buf_size(device)) {
++        ggml_cuda_set_device(device);
++        CUDA_CHECK(cudaMalloc(&ctx->mmq_stream_buf, size));
++        CUDA_CHECK(cudaMemset(ctx->mmq_stream_buf, 0, size));
++    }
++
+     ggml_backend_t cuda_backend = new ggml_backend {
+         /* .guid    = */ ggml_backend_cuda_guid(),
+         /* .iface   = */ ggml_backend_cuda_interface,
+diff --git a/ggml/src/ggml-cuda/mmq-few-tables.cuh b/ggml/src/ggml-cuda/mmq-few-tables.cuh
+index 65a3be8..28a5b44 100644
+--- a/ggml/src/ggml-cuda/mmq-few-tables.cuh
++++ b/ggml/src/ggml-cuda/mmq-few-tables.cuh
+@@ -261,3 +261,87 @@ static const __device__ __align__(16) uint32_t iq2xs_grid_neg[512][4] = {
+     {0x082b2b08, 0x2b2b2b2b, 0xf0fefef0, 0xfefefefe}, {0x082b2b2b, 0x2b2b2b2b, 0xf0fefefe, 0xfefefefe},
+     {0x2b190819, 0x2b2b2b2b, 0xfefef0fe, 0xfefefefe}, {0x2b2b2b2b, 0x2b2b2b2b, 0xfefefefe, 0xfefefefe},
+ };
++
++// PRMT selectors for the 8 values of an IQ2_XS entry, one nibble each: iq2xs_grid as 0, 1, 2 for 8, 25, 43 [512], then the signs as 0 or 4 [128].
++static const __device__ uint32_t iq2xs_sel[512 + 128] = {
++    0x00000000, 0x00000002, 0x00000011, 0x00000020, 0x00000022, 0x00000101, 0x00000110, 0x00000112,
++    0x00000121, 0x00000200, 0x00000202, 0x00000211, 0x00000220, 0x00001001, 0x00001010, 0x00001012,
++    0x00001021, 0x00001100, 0x00001102, 0x00001111, 0x00001120, 0x00001201, 0x00001210, 0x00002000,
++    0x00002002, 0x00002011, 0x00002020, 0x00002101, 0x00002110, 0x00002121, 0x00002200, 0x00010001,
++    0x00010010, 0x00010012, 0x00010021, 0x00010100, 0x00010102, 0x00010111, 0x00010120, 0x00010122,
++    0x00010201, 0x00010210, 0x00011000, 0x00011002, 0x00011011, 0x00011020, 0x00011101, 0x00011110,
++    0x00011200, 0x00011220, 0x00012001, 0x00012010, 0x00012100, 0x00020000, 0x00020002, 0x00020011,
++    0x00020020, 0x00020101, 0x00020110, 0x00020200, 0x00021001, 0x00021010, 0x00021100, 0x00021111,
++    0x00022000, 0x00022022, 0x00100001, 0x00100010, 0x00100012, 0x00100021, 0x00100100, 0x00100102,
++    0x00100111, 0x00100120, 0x00100201, 0x00100210, 0x00101000, 0x00101002, 0x00101011, 0x00101020,
++    0x00101101, 0x00101110, 0x00101112, 0x00101200, 0x00102001, 0x00102010, 0x00102100, 0x00110000,
++    0x00110002, 0x00110011, 0x00110020, 0x00110101, 0x00110110, 0x00110200, 0x00111001, 0x00111010,
++    0x00111100, 0x00111201, 0x00112000, 0x00120001, 0x00120010, 0x00120100, 0x00120212, 0x00121000,
++    0x00121002, 0x00122010, 0x00200000, 0x00200002, 0x00200011, 0x00200020, 0x00200022, 0x00200101,
++    0x00200110, 0x00200200, 0x00200211, 0x00201001, 0x00201010, 0x00201100, 0x00201120, 0x00202000,
++    0x00202200, 0x00202222, 0x00210001, 0x00210010, 0x00210100, 0x00211000, 0x00212001, 0x00212021,
++    0x00220000, 0x00220200, 0x00220220, 0x00222112, 0x00222200, 0x01000001, 0x01000010, 0x01000012,
++    0x01000021, 0x01000100, 0x01000102, 0x01000111, 0x01000120, 0x01000201, 0x01000210, 0x01001000,
++    0x01001002, 0x01001011, 0x01001020, 0x01001101, 0x01001110, 0x01001200, 0x01001222, 0x01002001,
++    0x01002010, 0x01002100, 0x01010000, 0x01010002, 0x01010011, 0x01010020, 0x01010101, 0x01010110,
++    0x01010200, 0x01011001, 0x01011010, 0x01011100, 0x01012000, 0x01012110, 0x01012112, 0x01020001,
++    0x01020010, 0x01020012, 0x01020100, 0x01021000, 0x01021200, 0x01100000, 0x01100002, 0x01100011,
++    0x01100020, 0x01100101, 0x01100110, 0x01100200, 0x01101001, 0x01101010, 0x01101021, 0x01101100,
++    0x01101210, 0x01102000, 0x01110001, 0x01110010, 0x01110100, 0x01111000, 0x01120000, 0x01120110,
++    0x01121021, 0x01200001, 0x01200010, 0x01200100, 0x01200102, 0x01201000, 0x01201110, 0x01202012,
++    0x01210000, 0x01210011, 0x01211212, 0x01221101, 0x01222221, 0x02000000, 0x02000002, 0x02000011,
++    0x02000020, 0x02000022, 0x02000101, 0x02000110, 0x02000200, 0x02001001, 0x02001010, 0x02001100,
++    0x02002000, 0x02002200, 0x02010001, 0x02010010, 0x02010100, 0x02011000, 0x02011020, 0x02011211,
++    0x02020000, 0x02020202, 0x02022000, 0x02022220, 0x02100001, 0x02100010, 0x02100100, 0x02100221,
++    0x02101000, 0x02110000, 0x02111001, 0x02111102, 0x02112121, 0x02120001, 0x02120122, 0x02122212,
++    0x02200000, 0x02200020, 0x02200022, 0x02200200, 0x02201111, 0x02202020, 0x02202202, 0x02211220,
++    0x02212100, 0x02220020, 0x02220200, 0x02222002, 0x02222020, 0x02222022, 0x10000001, 0x10000010,
++    0x10000012, 0x10000021, 0x10000100, 0x10000102, 0x10000111, 0x10000120, 0x10000201, 0x10000210,
++    0x10001000, 0x10001002, 0x10001011, 0x10001020, 0x10001022, 0x10001101, 0x10001110, 0x10001200,
++    0x10001211, 0x10002001, 0x10002010, 0x10002100, 0x10010000, 0x10010002, 0x10010011, 0x10010020,
++    0x10010101, 0x10010110, 0x10010200, 0x10011001, 0x10011010, 0x10011100, 0x10012000, 0x10012011,
++    0x10012202, 0x10020001, 0x10020010, 0x10020100, 0x10020102, 0x10020221, 0x10021000, 0x10100000,
++    0x10100002, 0x10100011, 0x10100020, 0x10100101, 0x10100110, 0x10100121, 0x10100200, 0x10101001,
++    0x10101010, 0x10101100, 0x10102000, 0x10102110, 0x10110001, 0x10110010, 0x10110100, 0x10110210,
++    0x10111000, 0x10112122, 0x10120000, 0x10120022, 0x10121010, 0x10121100, 0x10200001, 0x10200010,
++    0x10200100, 0x10201000, 0x10201011, 0x10201110, 0x10201202, 0x10210000, 0x10210101, 0x10211010,
++    0x10211100, 0x10211221, 0x10220010, 0x11000000, 0x11000002, 0x11000011, 0x11000020, 0x11000101,
++    0x11000110, 0x11000200, 0x11000220, 0x11001001, 0x11001010, 0x11001100, 0x11002000, 0x11010001,
++    0x11010010, 0x11010100, 0x11010111, 0x11011000, 0x11011002, 0x11020000, 0x11021010, 0x11022222,
++    0x11100001, 0x11100010, 0x11100100, 0x11100201, 0x11101000, 0x11101200, 0x11102001, 0x11102201,
++    0x11110000, 0x11110020, 0x11112000, 0x11112020, 0x11120201, 0x11121220, 0x11122201, 0x11200000,
++    0x11200110, 0x11201001, 0x11201100, 0x11202121, 0x11210122, 0x11211000, 0x11211002, 0x11222011,
++    0x12000001, 0x12000010, 0x12000100, 0x12001000, 0x12001110, 0x12001202, 0x12002012, 0x12002221,
++    0x12010000, 0x12020210, 0x12021022, 0x12022102, 0x12100000, 0x12100112, 0x12110100, 0x12111000,
++    0x12111011, 0x12112210, 0x12200001, 0x12201222, 0x12210211, 0x12220012, 0x12221110, 0x12221202,
++    0x20000000, 0x20000002, 0x20000011, 0x20000020, 0x20000101, 0x20000110, 0x20000200, 0x20000222,
++    0x20001001, 0x20001010, 0x20001100, 0x20002000, 0x20002002, 0x20002220, 0x20002222, 0x20010001,
++    0x20010010, 0x20010012, 0x20010100, 0x20011000, 0x20011101, 0x20011121, 0x20020000, 0x20020200,
++    0x20022000, 0x20022002, 0x20022200, 0x20022220, 0x20100001, 0x20100010, 0x20100100, 0x20100102,
++    0x20100111, 0x20101000, 0x20101200, 0x20102021, 0x20110000, 0x20111010, 0x20112211, 0x20120120,
++    0x20121222, 0x20200000, 0x20200020, 0x20200211, 0x20201122, 0x20202000, 0x20202002, 0x20202220,
++    0x20210012, 0x20220202, 0x20222000, 0x20222020, 0x20222112, 0x20222220, 0x21000001, 0x21000010,
++    0x21000100, 0x21001000, 0x21001112, 0x21002010, 0x21010000, 0x21010202, 0x21011210, 0x21021112,
++    0x21022021, 0x21100000, 0x21100011, 0x21101010, 0x21101100, 0x21101120, 0x21110221, 0x21112100,
++    0x21112102, 0x21121001, 0x21201101, 0x21202212, 0x21211021, 0x21220111, 0x21221200, 0x22000000,
++    0x22000002, 0x22000020, 0x22000022, 0x22000200, 0x22000222, 0x22002200, 0x22011101, 0x22011121,
++    0x22012212, 0x22020000, 0x22020002, 0x22020020, 0x22020222, 0x22022000, 0x22022200, 0x22101000,
++    0x22102111, 0x22121211, 0x22122120, 0x22200022, 0x22200200, 0x22200202, 0x22200220, 0x22202200,
++    0x22202220, 0x22210010, 0x22212010, 0x22212012, 0x22220220, 0x22220222, 0x22222101, 0x22222222,
++    0x00000000, 0x40000004, 0x40000040, 0x00000044, 0x40000400, 0x00000404, 0x00000440, 0x40000444,
++    0x40004000, 0x00004004, 0x00004040, 0x40004044, 0x00004400, 0x40004404, 0x40004440, 0x00004444,
++    0x40040000, 0x00040004, 0x00040040, 0x40040044, 0x00040400, 0x40040404, 0x40040440, 0x00040444,
++    0x00044000, 0x40044004, 0x40044040, 0x00044044, 0x40044400, 0x00044404, 0x00044440, 0x40044444,
++    0x40400000, 0x00400004, 0x00400040, 0x40400044, 0x00400400, 0x40400404, 0x40400440, 0x00400444,
++    0x00404000, 0x40404004, 0x40404040, 0x00404044, 0x40404400, 0x00404404, 0x00404440, 0x40404444,
++    0x00440000, 0x40440004, 0x40440040, 0x00440044, 0x40440400, 0x00440404, 0x00440440, 0x40440444,
++    0x40444000, 0x00444004, 0x00444040, 0x40444044, 0x00444400, 0x40444404, 0x40444440, 0x00444444,
++    0x44000000, 0x04000004, 0x04000040, 0x44000044, 0x04000400, 0x44000404, 0x44000440, 0x04000444,
++    0x04004000, 0x44004004, 0x44004040, 0x04004044, 0x44004400, 0x04004404, 0x04004440, 0x44004444,
++    0x04040000, 0x44040004, 0x44040040, 0x04040044, 0x44040400, 0x04040404, 0x04040440, 0x44040444,
++    0x44044000, 0x04044004, 0x04044040, 0x44044044, 0x04044400, 0x44044404, 0x44044440, 0x04044444,
++    0x04400000, 0x44400004, 0x44400040, 0x04400044, 0x44400400, 0x04400404, 0x04400440, 0x44400444,
++    0x44404000, 0x04404004, 0x04404040, 0x44404044, 0x04404400, 0x44404404, 0x44404440, 0x04404444,
++    0x44440000, 0x04440004, 0x04440040, 0x44440044, 0x04440400, 0x44440404, 0x44440440, 0x04440444,
++    0x04444000, 0x44444004, 0x44444040, 0x04444044, 0x44444400, 0x04444404, 0x04444440, 0x44444444,
++};
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 1ad31d1..9086575 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -537,6 +537,61 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char * const
+     }
+     mmq_few_add_scaled(sum, d, sum_d);
+ }
++
++// The same with the selector table in shared memory: sel gives the values and signs of an entry as PRMT nibbles.
++template <int ncg>
++static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs_sel(
++        const char * const (&x)[2], const uint32_t * sel, const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
++    const int t     = threadIdx.x % 4;
++    const int upper = t < 2 ? 0 : -1;
++
++    uint32_t sl[2][2]; // bytes: the scales of the entries 0 and 1 of the 8 sub-blocks
++    uint32_t sh[2][2]; // bytes: the scales of the entries 2 and 3
++    float    d[2];
++#pragma unroll
++    for (int r = 0; r < 2; ++r) {
++        const block_iq2_xs * bx = (const block_iq2_xs *) x[r];
++        d[r] = 0.125f*__half2float(bx->d);
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint32_t v = get_int_b2(bx->scales, j);
++            sl[r][j] = ((v << 1) & 0x1E1E1E1E) | 0x01010101;
++            sh[r][j] = ((v >> 3) & 0x1E1E1E1E) | 0x01010101;
++        }
++    }
++
++    float sum_d[ncg][4] = {{0.0f}};
++#pragma unroll
++    for (int s = 0; s < 8; ++s) {
++        int lo[2];
++        int hi[2];
++        int s0[2];
++        int s1[2];
++#pragma unroll
++        for (int r = 0; r < 2; ++r) {
++            const uint32_t q = ((const block_iq2_xs *) x[r])->qs[4*s + t]; // 9 bit grid index, 7 bit signs
++            const uint32_t v = sel[q & 511] | sel[512 + (q >> 9)];
++            lo[r] = __byte_perm(0x002B1908, 0x00D5E7F8, v); // 8, 25, 43, 0, -8, -25, -43, 0
++            hi[r] = __byte_perm(0x002B1908, 0x00D5E7F8, v >> 16);
++            s0[r] = __byte_perm(sl[r][s/4], 0, 0x4440 + s % 4);
++            s1[r] = __byte_perm(sh[r][s/4], 0, 0x4440 + s % 4) - s0[r];
++        }
++#pragma unroll
++        for (int c = 0; c < ncg; ++c) {
++            const int2 b = mmq_few_get_b(yf[c], s);
++            const tile<16, 8, int> C0 = mmq_few_mma(lo, hi, b);
++            const tile<16, 8, int> C1 = mmq_few_mma(lo, hi, make_int2(b.x & upper, b.y & upper));
++
++            const float2 dy = mmq_few_get_d<mmq_few_ds_layout(GGML_TYPE_IQ2_XS)>(yf[c], s);
++            sum_d[c][0] += dy.x * float(C0.x[0]*s0[0] + C1.x[0]*s1[0]);
++            sum_d[c][1] += dy.y * float(C0.x[1]*s0[0] + C1.x[1]*s1[0]);
++            sum_d[c][2] += dy.x * float(C0.x[2]*s0[1] + C1.x[2]*s1[1]);
++            sum_d[c][3] += dy.y * float(C0.x[3]*s0[1] + C1.x[3]*s1[1]);
++        }
++    }
++    mmq_few_add_scaled(sum, d, sum_d);
++}
++
+ template <int ncg>
+ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+     const int t = threadIdx.x % 4;
+@@ -1058,6 +1113,210 @@ static __global__ void mul_mat_q_few(
+ #endif // defined(CP_ASYNC_AVAILABLE)
+ }
+ 
++// Stream version of mul_mat_q_few for a 2D src0 (weights): the steps (2 units of 256 values of 16 rows) of all rows are one sequence, which is split evenly
++// between the warps of a grid that fits onto the GPU at once. With one CUDA block per 16 rows most SMs idle at the end, as there are only a few blocks per SM.
++// A row tile that belongs to several warps is summed up in warp order by the last one of them, so the result does not depend on the timing.
++static constexpr int MMQ_STREAM_NUNITS  = 2;
++static constexpr int MMQ_STREAM_MAX_NCG = 2;
++static constexpr int MMQ_STREAM_BLOCKS  = 2;       // CUDA blocks per SM
++static constexpr int MMQ_STREAM_NTILES  = 1 << 15; // max. number of row tiles
++static constexpr int MMQ_STREAM_NCOLS   = 64;      // max. number of src1 columns, in several passes
++static constexpr int MMQ_STREAM_NSEL    = 512 + 128;
++
++static constexpr __host__ __device__ bool mmq_stream_supported(const ggml_type type) {
++    return type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_Q2_K  || type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ3_S ||
++           type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K;
++}
++
++static constexpr __host__ __device__ int mmq_stream_nbytes_sel(const ggml_type type) {
++    return type == GGML_TYPE_IQ2_XS ? MMQ_STREAM_NSEL*4 : 0;
++}
++
++static constexpr __host__ __device__ int mmq_stream_nbytes_shared(const ggml_type type) {
++    return mmq_stream_nbytes_sel(type) + MMQ_FEW_NWARPS*2*MMQ_FEW_NROWS*mmq_few_sram_stride(type, MMQ_STREAM_NUNITS);
++}
++
++// y: the first column group of this pass, ncg_y: column groups per unit in y
++template <ggml_type type, int ncg>
++__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), MMQ_STREAM_BLOCKS)
++static __global__ void mul_mat_q_stream(
++        const char * x, const int4 * y, float * dst, unsigned int * count, float4 * parts,
++        const int nunits, const int ncg_y, const int nrows_x, const int ncols, const int stride_row_x, const int64_t stride_col_dst) {
++#if defined(CP_ASYNC_AVAILABLE)
++    constexpr int  nwarps      = MMQ_FEW_NWARPS;
++    constexpr int  warp_size   = ggml_cuda_get_physical_warp_size();
++    constexpr int  nus         = MMQ_STREAM_NUNITS;
++    constexpr int  unit_size   = mmq_few_unit_size(type);
++    constexpr bool unaligned   = mmq_few_unaligned(type, nus);
++    constexpr int  nchunks     = mmq_few_nchunks(type, nus);
++    constexpr int  sram_stride = mmq_few_sram_stride(type, nus);
++    constexpr int  ncopies     = MMQ_FEW_NROWS*nchunks;
++    constexpr int  nbytes_stage = MMQ_FEW_NROWS*sram_stride;
++
++    extern __shared__ char data_mmq_stream[];
++    uint32_t * sel = (uint32_t *) data_mmq_stream;
++    if constexpr (type == GGML_TYPE_IQ2_XS) {
++#pragma unroll
++        for (int i = threadIdx.y*warp_size + threadIdx.x; i < MMQ_STREAM_NSEL; i += nwarps*warp_size) {
++            sel[i] = iq2xs_sel[i];
++        }
++        __syncthreads();
++    }
++    char * ring = data_mmq_stream + mmq_stream_nbytes_sel(type) + threadIdx.y*2*nbytes_stage;
++
++    const unsigned int nsteps = nunits/nus; // per row tile
++    const unsigned int total  = ((nrows_x + MMQ_FEW_NROWS - 1)/MMQ_FEW_NROWS)*nsteps;
++    const unsigned int nw     = gridDim.x*nwarps;
++    const unsigned int w      = blockIdx.x*nwarps + threadIdx.y;
++    const unsigned int p0     = uint64_t(total)*w/nw;
++    const unsigned int p1     = uint64_t(total)*(w + 1)/nw;
++
++    const int g = threadIdx.x/4;
++
++    auto load_stage = [&](const int stage, const int tile, const int st) {
++        const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage*nbytes_stage);
++        const char * xt = x + int64_t(tile)*(MMQ_FEW_NROWS*stride_row_x) + st*nus*unit_size;
++#pragma unroll
++        for (int c0 = 0; c0 < ncopies; c0 += warp_size) {
++            const int c  = c0 + threadIdx.x;
++            const int i  = c / nchunks;
++            const int ic = c % nchunks;
++            if ((ncopies % warp_size == 0 || c < ncopies) && tile*MMQ_FEW_NROWS + i < nrows_x) {
++                const char * src = xt + i*stride_row_x;
++                const int    off = unaligned ? (uintptr_t) src % 16 : 0;
++                if (!unaligned || 16*ic < off + nus*unit_size) {
++                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
++                }
++            }
++        }
++    };
++    auto load_y = [&](mmq_few_y_frag (&yf)[ncg], const int iu) {
++#pragma unroll
++        for (int c = 0; c < ncg; ++c) {
++            mmq_few_load_y(yf[c], y + (iu*ncg_y + c)*MMQ_FEW_Q8_1_INT4);
++        }
++    };
++    auto store = [&](const int tile, const float (&sum)[ncg][4]) {
++#pragma unroll
++        for (int c = 0; c < ncg; ++c) {
++#pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                const int i = tile*MMQ_FEW_NROWS + ggml_cuda_mma::tile<16, 8, int>::get_i(l);
++                const int j = c*MMQ_FEW_NCOLS    + ggml_cuda_mma::tile<16, 8, int>::get_j(l);
++                if (i < nrows_x && j < ncols) {
++                    dst[j*stride_col_dst + i] = sum[c][l];
++                }
++            }
++        }
++    };
++
++    int  tile  = p0/nsteps, st = p0 % nsteps; // current step
++    int  tile1 = tile, st1 = st;              // step to load
++    bool first = st == 0;                     // the sum starts with the first step of the row tile
++
++    if (p0 < p1) {
++        load_stage(0, tile1, st1);
++    }
++    cp_async_commit_group();
++
++    mmq_few_y_frag yf[nus][ncg];
++#pragma unroll
++    for (int k = 0; k < nus; ++k) {
++        load_y(yf[k], st*nus + k);
++    }
++
++    float sum[ncg][4] = {{0.0f}};
++    for (unsigned int p = p0; p < p1; ++p) {
++        const int stage = (p - p0) % 2;
++        if (p + 1 < p1) {
++            if (++st1 == (int) nsteps) {
++                st1 = 0;
++                tile1++;
++            }
++            load_stage(stage ^ 1, tile1, st1);
++        }
++        cp_async_commit_group();
++        cp_async_wait_group<1>();
++        ggml_cuda_syncwarp();
++
++        const char * xs = ring + stage*nbytes_stage + g*sram_stride;
++        int off[2] = {0, 0};
++        if constexpr (unaligned) {
++            const unsigned int low = (unsigned int) (uintptr_t) x + (tile*MMQ_FEW_NROWS + g)*stride_row_x + st*nus*unit_size;
++            off[0] = low % 16;
++            off[1] = (low + 8*stride_row_x) % 16;
++        }
++#pragma unroll
++        for (int k = 0; k < nus; ++k) {
++            const char * const xr[2] = {xs + off[0] + k*unit_size, xs + 8*sram_stride + off[1] + k*unit_size};
++            if constexpr (type == GGML_TYPE_IQ2_XS) {
++                mmq_few_vec_dot_iq2_xs_sel<ncg>(xr, sel, yf[k], sum);
++            } else {
++                mmq_few_vec_dot<type, ncg>(xr, yf[k], sum);
++            }
++            load_y(yf[k], st1*nus + k);
++        }
++        ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
++
++        const bool last = st + 1 == (int) nsteps;
++        if (last || p + 1 == p1) {
++            if (first && last) {
++                store(tile, sum);
++            } else {
++                // slot 1 of a warp: a sum that starts with the row tile, slot 0: one that continues it
++                const unsigned int w0 = ((uint64_t(tile)*nsteps + 1)*nw - 1)/total;
++                const unsigned int w1 = (uint64_t(tile + 1)*nsteps*nw - 1)/total;
++                float4 * part = parts + (2*w + first)*ncg*warp_size + threadIdx.x;
++#pragma unroll
++                for (int c = 0; c < ncg; ++c) {
++                    part[c*warp_size] = make_float4(sum[c][0], sum[c][1], sum[c][2], sum[c][3]);
++                }
++                ggml_cuda_syncwarp();
++                __threadfence();
++                int is_last = 0;
++                if (threadIdx.x == 0) {
++                    is_last = atomicAdd(count + tile, 1u) == w1 - w0;
++                    if (is_last) {
++                        count[tile] = 0; // for the next mat-mul
++                    }
++                }
++                is_last = __shfl_sync(0xFFFFFFFF, is_last, 0);
++                if (is_last) {
++                    __threadfence(); // pairs with the fences of the other warps
++#pragma unroll
++                    for (int l = 0; l < 4*ncg; ++l) {
++                        sum[l/4][l % 4] = 0.0f;
++                    }
++                    for (unsigned int v = w0; v <= w1; ++v) {
++#pragma unroll
++                        for (int c = 0; c < ncg; ++c) {
++                            // not from L1, which may still hold the part of an earlier mat-mul
++                            const float4 other = __ldcg(parts + ((2*v + (v == w0))*ncg + c)*warp_size + threadIdx.x);
++                            sum[c][0] += other.x;
++                            sum[c][1] += other.y;
++                            sum[c][2] += other.z;
++                            sum[c][3] += other.w;
++                        }
++                    }
++                    store(tile, sum);
++                }
++            }
++#pragma unroll
++            for (int l = 0; l < 4*ncg; ++l) {
++                sum[l/4][l % 4] = 0.0f;
++            }
++            first = true;
++        }
++        tile = tile1;
++        st   = st1;
++    }
++    cp_async_wait_all();
++#else
++    GGML_UNUSED_VARS(x, y, dst, count, parts, nunits, ncg_y, nrows_x, ncols, stride_row_x, stride_col_dst);
++    NO_DEVICE_CODE;
++#endif // defined(CP_ASYNC_AVAILABLE)
++}
++
+ // RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
+ //   A = src1, B = src0, C = A @ B.
+ //   A and B: lane l holds the column resp. row l%16, the values [16k, 16k + 16) on RDNA3 and [8*(l/16), 8*(l/16) + 8) on RDNA4.
+@@ -1438,6 +1697,73 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
+         (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/sizeof(float)), x_is_constant, pairs);
+ }
+ 
++size_t ggml_cuda_mmq_stream_buf_size(const int device) {
++    const auto & dev = ggml_cuda_info().devices[device];
++    if (!ampere_mma_available(dev.cc)) {
++        return 0;
++    }
++    return MMQ_STREAM_NTILES*sizeof(unsigned int) + size_t(dev.nsm)*MMQ_STREAM_BLOCKS*MMQ_FEW_NWARPS*2*MMQ_STREAM_MAX_NCG*WARP_SIZE*sizeof(float4);
++}
++
++template <ggml_type type, int ncg>
++static void launch_mul_mat_q_stream(const ggml_tensor * src0, const ggml_tensor * dst, const int4 * src1_q, const int ncg_y, const int col0, void * buf, cudaStream_t stream) {
++    const int nunits  = src0->ne[0] / QK_K;
++    const int nsm     = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
++    const int64_t total = (src0->ne[1] + MMQ_FEW_NROWS - 1)/MMQ_FEW_NROWS*(nunits/MMQ_STREAM_NUNITS);
++
++    const int nbytes_shared = mmq_stream_nbytes_shared(type);
++    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_stream<type, ncg>), nbytes_shared);
++
++    const dim3 block_nums(std::max<int64_t>(1, std::min<int64_t>(nsm*MMQ_STREAM_BLOCKS, total/MMQ_FEW_NWARPS)), 1, 1);
++    const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
++    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
++
++    const int64_t stride_col_dst = dst->nb[1]/sizeof(float);
++    ggml_cuda_kernel_launch(mul_mat_q_stream<type, ncg>, params,
++        (const char *) src0->data, src1_q + (col0/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4, (float *) dst->data + col0*stride_col_dst,
++        (unsigned int *) buf, (float4 *) ((unsigned int *) buf + MMQ_STREAM_NTILES),
++        nunits, ncg_y, (int) src0->ne[1], std::min((int) dst->ne[1] - col0, ncg*MMQ_FEW_NCOLS), (int) src0->nb[1], stride_col_dst);
++}
++
++template <ggml_type type>
++static void launch_mul_mat_q_stream_passes(const ggml_tensor * src0, const ggml_tensor * dst, const int4 * src1_q, void * buf, cudaStream_t stream) {
++    if constexpr (mmq_stream_supported(type)) {
++        const int ncols = dst->ne[1];
++        const int ncg_y = (ncols + MMQ_FEW_NCOLS - 1)/MMQ_FEW_NCOLS;
++        for (int col0 = 0; col0 < ncols; col0 += MMQ_STREAM_MAX_NCG*MMQ_FEW_NCOLS) {
++            if (ncols - col0 > MMQ_FEW_NCOLS) {
++                launch_mul_mat_q_stream<type, 2>(src0, dst, src1_q, ncg_y, col0, buf, stream);
++            } else {
++                launch_mul_mat_q_stream<type, 1>(src0, dst, src1_q, ncg_y, col0, buf, stream);
++            }
++        }
++    } else {
++        GGML_ABORT("fatal error");
++    }
++}
++
++// Env GGML_CUDA_MMQ_STREAM=0 turns the stream version off, GGML_CUDA_MMQ_STREAM_MIN and _MAX set the range of src1 columns (for tuning).
++static bool mmq_stream_use(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_CUDA_MMQ_STREAM");
++        const char * opt = getenv("GGML_CUDA_GRAPH_OPT"); // concurrent streams would share the scratch
++        return (env == nullptr || atoi(env) != 0) && (opt == nullptr || atoi(opt) == 0);
++    }();
++    static const int env_min = getenv("GGML_CUDA_MMQ_STREAM_MIN") ? atoi(getenv("GGML_CUDA_MMQ_STREAM_MIN")) : 0;
++    static const int env_max = getenv("GGML_CUDA_MMQ_STREAM_MAX") ? atoi(getenv("GGML_CUDA_MMQ_STREAM_MAX")) : MMQ_STREAM_NCOLS;
++
++    if (!enabled || ids || !ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN || !mmq_stream_supported(src0->type)) {
++        return false;
++    }
++    const int min_ncols = env_min ? env_min : 2;
++    return src1->ne[1] >= min_ncols && src1->ne[1] <= std::min(env_max, MMQ_STREAM_NCOLS) &&
++        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++        src0->ne[0] % (MMQ_STREAM_NUNITS*QK_K) == 0 && src0->ne[0] >= 8*QK_K && src0->ne[1] >= 4*MMQ_FEW_NROWS &&
++        src0->ne[1] <= int64_t(MMQ_STREAM_NTILES)*MMQ_FEW_NROWS && src0->nb[1] < (1 << 24) && mmq_few_is_constant(src0) &&
++        ggml_cuda_is_aligned(src0, mmq_few_unaligned(src0->type, MMQ_STREAM_NUNITS) ? (ggml_type_size(src0->type) % 4 == 0 ? 4 : 2) : 16) &&
++        ggml_cuda_is_aligned(src1, 16);
++}
++
+ static int mmq_few_ncg(const int64_t ncols) {
+     return (ncols + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+ }
+@@ -1618,6 +1944,30 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+     const int nunits = ne00 / QK_K;
+     const int ncg    = ids ? 1 : mmq_few_ncg(ne11);
+     const int cc     = ggml_cuda_info().devices[ctx.device].cc;
++
++    if (ctx.mmq_stream_buf && mmq_stream_use(src0, src1, ids, cc)) {
++        GGML_ASSERT(!fusion && ctx.curr_stream_no == 0);
++        ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(nunits)*ncg*MMQ_FEW_Q8_1_INT4);
++        static const int dev_skip = getenv("GGML_CUDA_DEV_SKIP") ? atoi(getenv("GGML_CUDA_DEV_SKIP")) : 0; // [DEV] 1: no mat-mul, 2: no mat-mul and quantization, 3: no quantization
++        if (dev_skip < 2) {
++        quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), mmq_few_order_of(src0->type),
++            ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, 1, 1, stream);
++        }
++        if (dev_skip == 1 || dev_skip == 2) {
++            return;
++        }
++        switch (src0->type) {
++            case GGML_TYPE_Q2_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q2_K>  (src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_Q3_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q3_K>  (src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_Q4_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q4_K>  (src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_IQ2_XS: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ2_XS>(src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_IQ3_S:  launch_mul_mat_q_stream_passes<GGML_TYPE_IQ3_S> (src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_IQ4_NL: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ4_NL>(src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_IQ4_XS: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ4_XS>(src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
++            default:               GGML_ABORT("fatal error");
++        }
++        return;
++    }
+     const bool fp4   = !ids && mmq_few_use_fp4(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
+ 
+     if (src0->type == GGML_TYPE_F8_E4M3) {
+@@ -1786,6 +2136,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != ggml_type_size(src1->type)) {
+         return false;
+     }
++    if (mmq_stream_use(src0, src1, ids, cc)) {
++        return true;
++    }
+     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
+     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
+     // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row
+diff --git a/ggml/src/ggml-cuda/mmq-few.cuh b/ggml/src/ggml-cuda/mmq-few.cuh
+index 8a1a4db..84e72bc 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cuh
++++ b/ggml/src/ggml-cuda/mmq-few.cuh
+@@ -3,6 +3,9 @@
+ #include "common.cuh"
+ 
+ // ids != nullptr: MUL_MAT_ID. dst is the MUL_MAT or MUL_MAT_ID node, it holds the src1 precision requested by the graph.
++// bytes of ggml_backend_cuda_context::mmq_stream_buf, which has to be zero at the start (0: not used on this device)
++size_t ggml_cuda_mmq_stream_buf_size(int device);
++
+ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
+ 
+ // fusion: only the scalar weight scale of an NVFP4 or F8_E4M3 src0 (x_scale) and the requested src1 precision of the MUL_MAT, applied in the write-back.
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 77c9d4b..a8b728e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1877,9 +1877,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
+-    auto * res = get_gf_res_prev();
++    auto * res = get_gf_res_prev(ubatch.embd || ubatch.embd_row);
+     auto * gf  = res->get_gf();
+ 
++    static const int n_prof = getenv("LLAMA_UBATCH_PROF") ? atoi(getenv("LLAMA_UBATCH_PROF")) : 0;
++    struct ubatch_prof {
++        int64_t n = 0, n_build = 0, t_build = 0, t_input = 0, t_compute = 0;
++    };
++    static std::map<const void *, ubatch_prof> profs;
++    const int64_t t0 = n_prof ? ggml_time_us() : 0;
++    const bool    rebuilt = graph_reuse_disable || gf_res_prev_active != res;
++
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+@@ -1916,6 +1924,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         gf_res_prev_active = res;
+     }
+ 
++    const int64_t t1 = n_prof ? ggml_time_us() : 0;
++
+     // set the input data for the input tensors
+     {
+         //const auto t_start_us = ggml_time_us();
+@@ -1926,6 +1936,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    const int64_t t2 = n_prof ? ggml_time_us() : 0;
++
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+@@ -1933,6 +1945,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    if (n_prof) {
++        auto & p = profs[res];
++        p.n_build   += rebuilt;
++        p.t_build   += t1 - t0;
++        p.t_input   += t2 - t1;
++        p.t_compute += ggml_time_us() - t2;
++        if (++p.n == n_prof) {
++            fprintf(stderr, "[ubatch] %4d nodes, %2d tokens: build %.2f (%d%% new) inputs %.2f compute call %.2f ms, %d splits\n", ggml_graph_n_nodes(res->get_gf()), (int) ubatch.n_tokens,
++                1e-3*p.t_build/p.n, (int) (100*p.n_build/p.n), 1e-3*p.t_input/p.n, 1e-3*p.t_compute/p.n, ggml_backend_sched_get_n_splits(sched.get()));
++            fflush(stderr);
++            p = {};
++        }
++    }
++
+     ret = GGML_STATUS_SUCCESS;
+ 
+     return res;
+@@ -3022,8 +3048,8 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
+     return static_cast<llm_graph_result *>(gf_res_reserve.get());
+ }
+ 
+-llm_graph_result * llama_context::get_gf_res_prev() {
+-    return gf_res_prev[n_outputs > 0].get();
++llm_graph_result * llama_context::get_gf_res_prev(bool embd) {
++    return gf_res_prev[(n_outputs > 0) + 2*embd].get();
+ }
+ 
+ // pack sampler outputs into as few sequences as possible before using sequences without samplers
+diff --git a/src/llama-context.h b/src/llama-context.h
+index b036d46..fc91b6d 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -290,7 +290,7 @@ public:
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
+ private:
+-    llm_graph_result * get_gf_res_prev();
++    llm_graph_result * get_gf_res_prev(bool embd = false);
+ 
+     llm_graph_params graph_params(
+                         llm_graph_result * res,
+@@ -456,8 +456,8 @@ private:
+     std::vector<ggml_backend_buffer_type_t> backend_buft;
+     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+ 
+-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
+-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
++    // Separate arenas give batches with and without outputs, and with tokens and embeddings, distinct CUDA graph cache keys.
++    std::array<llm_graph_result_ptr, 4> gf_res_prev;
+     llm_graph_result_ptr gf_res_reserve;
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index c37e962..8fd99bb 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -144,6 +144,11 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+ 
++    // right after the logits, so that they stay on the backend of the logits when the selector tables are on the CPU.
++    // otherwise all logits are copied to the host for a few candidates
++    ggml_build_forward_expand(g.gf, unary);
++    ggml_build_forward_expand(g.gf, gate);
++
+     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+     // position varies fastest, sequences are the outer dimension.
+     ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index aee5a3c..9fb47bf 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14761,6 +14761,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // CUDA stream few-row MMQ (only for weights): all warps split the row tiles between them. Tiles shared by many warps (few long rows), many tiles per
++    // warp, partial tiles, 1 to 8 column groups (several passes). The counters are reused by the next test, so a wrong reset shows up there.
++    for (ggml_type type_a : { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
++        for (int n : { 2, 5, 8, 9, 16, 17, 33, 64 }) {
++            for (const auto & mk : std::vector<std::array<int64_t, 2>>{ {64, 2048}, {70, 33280}, {1023, 4096}, {1664, 6656}, {6656, 4608} }) {
++                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
++            }
++        }
++        for (int n : { 5, 16 }) {
++            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  6656, n, 19968, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
++            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 19968, n,  6656, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
++        }
++    }
++
+     // The SYCL backend picks between one and two output rows per subgroup by row count when there
+     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
+     // sides of that boundary, including an odd row count above it for the row-pair tail.
+-- 
+2.56.1.windows.2
+

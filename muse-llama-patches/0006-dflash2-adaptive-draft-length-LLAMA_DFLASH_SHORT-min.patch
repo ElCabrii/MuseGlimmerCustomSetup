@@ -1,0 +1,239 @@
+From fc880ea2a2d1fe85ff69eeadc8ac088572b2eb7c Mon Sep 17 00:00:00 2001
+From: ElCabrii <144121693+ElCabrii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:26:17 +0100
+Subject: [PATCH 6/7] dflash2: adaptive draft length (LLAMA_DFLASH_SHORT),
+ min-p on the draft distribution, graph slots per batch size, dev traces and
+ op skipping
+
+---
+ common/sampling.cpp             | 28 +++++++++++++++++++
+ common/speculative.cpp          | 49 +++++++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/ggml-cuda.cu |  9 ++++++
+ src/llama-context.cpp           |  6 ++--
+ src/llama-context.h             |  5 ++--
+ 5 files changed, 90 insertions(+), 7 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index cc85c0c..4567123 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -793,6 +793,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+ 
+     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
+ 
++    // [DEV] env LLAMA_SPEC_PTRACE=FILE: the draft's candidates of each checked token with their score and target probability
++    static FILE * trace = getenv("LLAMA_SPEC_PTRACE") ? fopen(getenv("LLAMA_SPEC_PTRACE"), "w") : nullptr;
++    if (trace) {
++        fprintf(trace, "R\n");
++    }
++
+     size_t i = 0;
+     for (; i < draft.size(); i++) {
+         // leaves the target distribution in the candidate array
+@@ -838,6 +844,21 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+             }
+         }
+ 
++        if (trace) {
++            fprintf(trace, "C %d %d %.4f", (int) i, draft[i], p_x);
++            for (const auto & e : q) {
++                float p = 0.0f;
++                for (size_t k = 0; k < cur_p->size; ++k) {
++                    if (cur_p->data[k].id == e.id) {
++                        p = p_of(k);
++                        break;
++                    }
++                }
++                fprintf(trace, " %d:%.3f:%.4f", e.id, e.logit, p);
++            }
++            fprintf(trace, "\n");
++        }
++
+         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+             common_sampler_accept(gsmpl, draft[i], true);
+             result.push_back(draft[i]);
+@@ -882,6 +903,13 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+         result.push_back(id);
+     }
+ 
++    if (trace) {
++        for (const llama_token id : result) {
++            fprintf(trace, "T %d\n", id);
++        }
++        fflush(trace);
++    }
++
+     return result;
+ }
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index cafc446..add23e8 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1666,12 +1666,38 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
+ 
++    // env LLAMA_DFLASH_SHORT=N: draft N tokens, and n_max only when a long draft is likely to pay off: the last round accepted
++    // long_min_accepted, and the product of the top probabilities up to position N + 1 is at least long_min_conf.
++    // Decided from the already drafted prefix only, so rejection sampling stays exact.
++    static constexpr int   long_min_accepted = 4;
++    static constexpr float long_min_conf     = 0.4f;
++    static constexpr float draft_min_p       = 0.05f;
++    const int32_t        n_short = getenv("LLAMA_DFLASH_SHORT") ? atoi(getenv("LLAMA_DFLASH_SHORT")) : 0;
++    std::vector<int32_t> last_accepted;
++
++    // [DEV] env LLAMA_DFLASH_TRACE=FILE: a line per round, "accepted | max q of each position"
++    FILE *      trace = getenv("LLAMA_DFLASH_TRACE") ? fopen(getenv("LLAMA_DFLASH_TRACE"), "w") : nullptr;
++    std::string trace_line;
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (trace && !is_other && !trace_line.empty()) {
++            fprintf(trace, "%d |%s\n", (int) n_accepted, trace_line.c_str());
++            fflush(trace);
++            trace_line.clear();
++        }
++        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++            last_accepted[seq_id] = is_other ? 0 : n_accepted;
++        }
++        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
++    }
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+         dflash2_rng.resize(n_seq);
+         dflash2_seed.assign(n_seq, -1);
++        last_accepted.assign(n_seq, 0);
+ 
+         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+         init({
+@@ -1686,6 +1712,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
++            last_accepted[seq_id] = 0;
++        }
++        if (trace) {
++            fprintf(trace, "begin\n");
+         }
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+@@ -1711,7 +1741,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const bool    is_short = n_short > 0 && n_short < params.n_max && last_accepted[seq_id] < long_min_accepted;
++            const int32_t n_draft  = is_short ? n_short : params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+@@ -1760,6 +1791,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            float   conf        = 1.0f;
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+@@ -1768,7 +1800,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
++                if (params.p_min > 0.0f || sample || n_short > 0) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+                     float sum = 0.0f;
+@@ -1779,6 +1811,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                     if (1.0f / sum < params.p_min) {
+                         break;
+                     }
++                    conf /= sum;
++                    if (trace) {
++                        trace_line += string_format(" %.4f", 1.0f / sum);
++                    }
++                    if (n_short > 0 && i == n_short + 1 && conf < long_min_conf) {
++                        break;
++                    }
++                    // the target's sampler usually cuts the tail of p (min-p, top-p), where a draft is always rejected
++                    sum = 0.0f;
++                    for (int32_t k = 0; k < top_k; ++k) {
++                        probs[k] = probs[k] < draft_min_p ? 0.0f : probs[k]; // relative to the argmax
++                        sum += probs[k];
++                    }
+                     for (int32_t k = 0; k < top_k; ++k) {
+                         probs[k] /= sum;
+                     }
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 29b7420..1d7ae7e 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3585,6 +3585,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                 ggml_cuda_internal_async_join(*cuda_ctx, node);
+ 
++                // [DEV] GGML_CUDA_DEV_SKIP_OPS=RMS_NORM,MUL,...: do not run these ops (MUL_MAT: quantized, HADAMARD: K/V rotations), to measure what they cost
++                static const std::string dev_skip = getenv("GGML_CUDA_DEV_SKIP_OPS") ? "," + std::string(getenv("GGML_CUDA_DEV_SKIP_OPS")) + "," : "";
++                if (!dev_skip.empty()) {
++                    const bool rot = node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_F32;
++                    if (dev_skip.find("," + std::string(rot ? "HADAMARD" : ggml_op_name(node->op)) + ",") != std::string::npos) {
++                        continue;
++                    }
++                }
++
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
+                 // only the first node of a fused group can join
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a8b728e..364954a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1877,7 +1877,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
+-    auto * res = get_gf_res_prev(ubatch.embd || ubatch.embd_row);
++    auto * res = get_gf_res_prev(ubatch.embd || ubatch.embd_row, ubatch.n_tokens > 8);
+     auto * gf  = res->get_gf();
+ 
+     static const int n_prof = getenv("LLAMA_UBATCH_PROF") ? atoi(getenv("LLAMA_UBATCH_PROF")) : 0;
+@@ -3048,8 +3048,8 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
+     return static_cast<llm_graph_result *>(gf_res_reserve.get());
+ }
+ 
+-llm_graph_result * llama_context::get_gf_res_prev(bool embd) {
+-    return gf_res_prev[(n_outputs > 0) + 2*embd].get();
++llm_graph_result * llama_context::get_gf_res_prev(bool embd, bool large) {
++    return gf_res_prev[(n_outputs > 0) + 2*embd + 4*large].get();
+ }
+ 
+ // pack sampler outputs into as few sequences as possible before using sequences without samplers
+diff --git a/src/llama-context.h b/src/llama-context.h
+index fc91b6d..e471b3c 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -290,7 +290,7 @@ public:
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
+ private:
+-    llm_graph_result * get_gf_res_prev(bool embd = false);
++    llm_graph_result * get_gf_res_prev(bool embd = false, bool large = false);
+ 
+     llm_graph_params graph_params(
+                         llm_graph_result * res,
+@@ -457,7 +457,8 @@ private:
+     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+ 
+     // Separate arenas give batches with and without outputs, and with tokens and embeddings, distinct CUDA graph cache keys.
+-    std::array<llm_graph_result_ptr, 4> gf_res_prev;
++    // Same for small and larger batches: drafts of varying length switch between the two every few rounds.
++    std::array<llm_graph_result_ptr, 8> gf_res_prev;
+     llm_graph_result_ptr gf_res_reserve;
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+-- 
+2.56.1.windows.2
+

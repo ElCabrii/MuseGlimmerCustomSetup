@@ -1,0 +1,756 @@
+From 7dd455fbc104d434c09e088d80d29d3948dc3cd7 Mon Sep 17 00:00:00 2001
+From: local <144121693+ElCabrii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:41:17 +0100
+Subject: [PATCH 1/7] cuda: few-row MMQ for Q2_K and IQ2_XS, MMA attention on
+ quantized K/V
+
+---
+ ggml/src/ggml-cuda/fattn-common.cuh           |  26 +-
+ ggml/src/ggml-cuda/fattn-mma-f16.cuh          |  28 +-
+ ggml/src/ggml-cuda/fattn-tile.cuh             |   3 +-
+ ggml/src/ggml-cuda/fattn.cu                   |  59 +++-
+ ggml/src/ggml-cuda/mmq-few-tables.cuh         | 263 ++++++++++++++++++
+ ggml/src/ggml-cuda/mmq-few.cu                 | 113 +++++++-
+ ...ttn-mma-f16-instance-q4_0-q4_0-ncols2_8.cu |   3 +
+ ...ttn-mma-f16-instance-q8_0-q8_0-ncols2_8.cu |   3 +
+ tests/test-backend-ops.cpp                    |   9 +
+ 9 files changed, 486 insertions(+), 21 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/mmq-few-tables.cuh
+ create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols2_8.cu
+ create mode 100644 ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols2_8.cu
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 8815fa3..0bf1058 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -931,7 +931,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
+ // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
+ // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
+ // dequantize_KV writes ne values per call.
+-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle,
+           typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
+ struct flash_attn_load_tile_dequant {
+     static __device__ __forceinline__ void load(
+@@ -988,7 +988,13 @@ struct flash_attn_load_tile_dequant {
+                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
+                         }
+                     }
+-                    ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
++                    T_dst * dst;
++                    if constexpr (use_swizzle) {
++                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
++                    } else {
++                        dst = tile_KV + i*stride_tile + k*cpy_ne;
++                    }
++                    ggml_cuda_memcpy_1<cpy_nb>(dst, tmp);
+                 }
+             }
+         };
+@@ -996,21 +1002,21 @@ struct flash_attn_load_tile_dequant {
+     }
+ };
+ 
+-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, use_swizzle, block_q4_0, half2> :
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, use_swizzle, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
+ 
+-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, half2> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
++template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, bool use_swizzle>
++struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, use_swizzle, block_q8_0, half2> :
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, use_swizzle, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
+ 
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, float> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, false, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
+ 
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
+-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
++    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, false, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
+ 
+ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
+ static __device__ __forceinline__ void flash_attn_load_tile(
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 5e001b6..97cc994 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -411,6 +411,13 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
+ #endif // CP_ASYNC_AVAILABLE
+ }
+ 
++// Quantized K/V data is dequantized while it is loaded, which cp.async cannot do.
++template <typename T_K>
++static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages_KV(
++        const int DKQ, const int DV, const int ncols1, const int ncols2, const bool use_sparse) {
++    return std::is_same_v<T_K, half2> ? ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) : 0;
++}
++
+ // ------------------------------------------------------------------------------------------------------------------
+ 
+ template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check, bool use_sparse>
+@@ -542,7 +549,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
+     constexpr int  nbatch_K2       = ggml_cuda_fattn_mma_get_nbatch_K2(DKQ, DV, ncols);
+     constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_get_nbatch_V2(DKQ, DV, ncols);
+     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg (DKQ, DV, ncols);
+-    constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages  (DKQ, DV, ncols1, ncols2, use_sparse);
++    constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages_KV<T_K>(DKQ, DV, ncols1, ncols2, use_sparse);
++    static_assert(std::is_same_v<T_K, half2> || (nbatch_K2 == DKQ/2 && nbatch_V2 == DV/2), "quantized K/V rows are loaded as a whole");
+ 
+     // FIXME this is causing performance regressions on AMD/V100.
+ #ifdef TURING_MMA_AVAILABLE
+@@ -1207,7 +1215,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+     constexpr int  nbatch_V2       = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols);
+     constexpr int  nbatch_combine  = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols);
+     constexpr bool Q_in_reg        = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols);
+-    constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, use_sparse);
++    constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages_KV<T_K>(DKQ, DV, ncols1, ncols2, use_sparse);
+ 
+     // FIXME this is causing performance regressions on AMD/V100.
+ #ifdef TURING_MMA_AVAILABLE
+@@ -1959,7 +1967,7 @@ static __global__ void flash_attn_ext_f16(
+ 
+     // Rotate the K/V block order: kbc uses K/V block (kbc - kbc_tile) % iter_k instead of kbc % iter_k, kbc_tile is the start of the CUDA block that started the tile.
+     // Then concurrent CUDA blocks use the same K/V blocks and can share them in L2. Only with multi-stage loading, else they all wait for the same K/V data.
+-    constexpr bool rotate = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
++    constexpr bool rotate = ggml_cuda_fattn_mma_get_nstages_KV<T_K>(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
+     const int kbc0     = kbc;
+     int       kbc_tile = kbc;
+     if (rotate && kb0_start != 0) {
+@@ -2091,7 +2099,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+     const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
+     const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
+     const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
+-    const int  nstages        = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, cc);
++    const int  nstages        = type_K == GGML_TYPE_F16 ? ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, cc) : 0;
+ 
+     const int cols_per_warp = std::min(ncols, get_cols_per_warp(cc));
+     const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
+@@ -2176,7 +2184,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
+ 
+     const bool async_kv_preload = nstages == 2 && !use_sparse;
+     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
+-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
++        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, type_K == GGML_TYPE_F16, type_V == GGML_TYPE_F16, true, use_sparse, warp_size_host, async_kv_preload);
+ }
+ 
+ 
+@@ -2227,6 +2235,16 @@ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(112, 112,  64, GGML_TYPE_F16, GGML_TYPE_F16)
+ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(128, 128,  64, GGML_TYPE_F16, GGML_TYPE_F16)
+ DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2(256, 256,  64, GGML_TYPE_F16, GGML_TYPE_F16)
+ 
++// Quantized K/V read in place, see ggml_cuda_flash_attn_ext_mma_use_quant.
++#define DECL_FATTN_MMA_QUANT_CASES(prefix, type)             \
++    prefix DECL_FATTN_MMA_F16_CASE(128, 128, 1, 8, type, type); \
++    prefix DECL_FATTN_MMA_F16_CASE(128, 128, 2, 8, type, type); \
++    prefix DECL_FATTN_MMA_F16_CASE(128, 128, 4, 8, type, type); \
++    prefix DECL_FATTN_MMA_F16_CASE(128, 128, 8, 8, type, type)  \
++
++DECL_FATTN_MMA_QUANT_CASES(extern, GGML_TYPE_Q4_0);
++DECL_FATTN_MMA_QUANT_CASES(extern, GGML_TYPE_Q8_0);
++
+ extern DECL_FATTN_MMA_F16_CASE(512, 512,  4,  2, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(512, 512,  8,  2, GGML_TYPE_F16, GGML_TYPE_F16);
+ extern DECL_FATTN_MMA_F16_CASE(512, 512, 16,  2, GGML_TYPE_F16, GGML_TYPE_F16);
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 850ea96..710f1d7 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -853,7 +853,8 @@ static __global__ void flash_attn_tile(
+     }
+ #endif // VOLTA_MMA_AVAILABLE
+ #ifdef TURING_MMA_AVAILABLE
+-    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && !bias_indexed) {
++    // Without an indexed bias only head size 128 is used, see ggml_cuda_fattn_tile_quant_max_queries.
++    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && !bias_indexed && DKQ != 128) {
+         NO_DEVICE_CODE;
+         return;
+     }
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 59538aa..555881a 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -487,10 +487,38 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
+     }
+ }
+ 
++// q4_0 and q8_0 K/V with head size 128 and at least 8 Q heads per K/V head: the MMA kernel dequantizes the K/V tiles while it loads them.
++// Other quantized K/V is converted to f16 first, all of it, which needs time and a buffer that grow with the context size.
++static bool ggml_cuda_flash_attn_ext_mma_use_quant(const int cc, const ggml_tensor * dst) {
++    static const bool enabled = getenv("GGML_CUDA_FATTN_MMA_QUANT") == nullptr || atoi(getenv("GGML_CUDA_FATTN_MMA_QUANT")) != 0;
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++
++    const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
++                          (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
++    return enabled && compiled && turing_mma_available(cc) && K->ne[0] == 128 && V->ne[0] == 128 &&
++        ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
++}
++
+ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+ 
++    if (ggml_cuda_flash_attn_ext_mma_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
++        if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
++            if (K->type == GGML_TYPE_Q4_0) {
++                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<128, 128, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
++                return;
++            }
++        }
++        if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
++            if (K->type == GGML_TYPE_Q8_0) {
++                ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<128, 128, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++                return;
++            }
++        }
++    }
++
+     if constexpr (GGML_CUDA_FA_F16_F16) {
+         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
+             ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
+@@ -641,6 +669,25 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
+     }
+ }
+ 
++// Turing and Ampere: up to this many queries the tile kernel reads q4_0 and q8_0 K/V in place.
++// The MMA kernel first converts the whole K/V cache to f16, which needs time and a buffer that grow with the context size.
++static int64_t ggml_cuda_fattn_tile_quant_max_queries() {
++    static const int64_t n = [] {
++        const char * env = getenv("GGML_CUDA_FATTN_TILE_QUANT");
++        return env ? (int64_t) atoll(env) : (int64_t) 0;
++    }();
++    return n;
++}
++
++// Smallest K/V length for which a single query uses the MMA kernel with quantized K/V instead of the vec kernel.
++static int64_t ggml_cuda_fattn_mma_quant_min_kv() {
++    static const int64_t n = [] {
++        const char * env = getenv("GGML_CUDA_FATTN_MMA_QUANT_MIN_KV");
++        return env ? (int64_t) atoll(env) : INT64_MAX;
++    }();
++    return n;
++}
++
+ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+ #ifndef FLASH_ATTN_AVAILABLE
+     GGML_UNUSED(device); GGML_UNUSED(dst);
+@@ -789,6 +836,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+         return BEST_FATTN_KERNEL_TILE;
+     }
+ 
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && cc < GGML_CUDA_CC_ADA_LOVELACE && gqa_opt_applies &&
++            K->ne[0] == 128 && Q->ne[1] > 1 && Q->ne[1] <= ggml_cuda_fattn_tile_quant_max_queries() &&
++            ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)) {
++        return BEST_FATTN_KERNEL_TILE;
++    }
++
+     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
+     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
+     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+@@ -814,7 +867,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+                         return BEST_FATTN_KERNEL_VEC;
+                     }
+                 } else {
+-                    if (Q->ne[1] == 1) {
++                    if (Q->ne[1] == 1 && !(K->ne[1] >= ggml_cuda_fattn_mma_quant_min_kv() && ggml_cuda_flash_attn_ext_mma_use_quant(cc, dst))) {
+                         return BEST_FATTN_KERNEL_VEC;
+                     }
+                 }
+@@ -912,8 +965,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+             need_f16_V = need_f16_K;
+             break;
+         case BEST_FATTN_KERNEL_MMA_F16:
+-            need_f16_K = true;
+-            need_f16_V = true;
++            need_f16_K = !ggml_cuda_flash_attn_ext_mma_use_quant(ggml_cuda_info().devices[device].cc, dst);
++            need_f16_V = need_f16_K;
+             break;
+         case BEST_FATTN_KERNEL_VEC: {
+             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
+diff --git a/ggml/src/ggml-cuda/mmq-few-tables.cuh b/ggml/src/ggml-cuda/mmq-few-tables.cuh
+new file mode 100644
+index 0000000..65a3be8
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmq-few-tables.cuh
+@@ -0,0 +1,263 @@
++#pragma once
++
++#include "common.cuh"
++
++// iq2xs_grid with a second half that negates its bytes: v ^ neg == -v. Entry i: the 8 values, then their 8 neg bytes.
++static const __device__ __align__(16) uint32_t iq2xs_grid_neg[512][4] = {
++    {0x08080808, 0x08080808, 0xf0f0f0f0, 0xf0f0f0f0}, {0x0808082b, 0x08080808, 0xf0f0f0fe, 0xf0f0f0f0},
++    {0x08081919, 0x08080808, 0xf0f0fefe, 0xf0f0f0f0}, {0x08082b08, 0x08080808, 0xf0f0fef0, 0xf0f0f0f0},
++    {0x08082b2b, 0x08080808, 0xf0f0fefe, 0xf0f0f0f0}, {0x08190819, 0x08080808, 0xf0fef0fe, 0xf0f0f0f0},
++    {0x08191908, 0x08080808, 0xf0fefef0, 0xf0f0f0f0}, {0x0819192b, 0x08080808, 0xf0fefefe, 0xf0f0f0f0},
++    {0x08192b19, 0x08080808, 0xf0fefefe, 0xf0f0f0f0}, {0x082b0808, 0x08080808, 0xf0fef0f0, 0xf0f0f0f0},
++    {0x082b082b, 0x08080808, 0xf0fef0fe, 0xf0f0f0f0}, {0x082b1919, 0x08080808, 0xf0fefefe, 0xf0f0f0f0},
++    {0x082b2b08, 0x08080808, 0xf0fefef0, 0xf0f0f0f0}, {0x19080819, 0x08080808, 0xfef0f0fe, 0xf0f0f0f0},
++    {0x19081908, 0x08080808, 0xfef0fef0, 0xf0f0f0f0}, {0x1908192b, 0x08080808, 0xfef0fefe, 0xf0f0f0f0},
++    {0x19082b19, 0x08080808, 0xfef0fefe, 0xf0f0f0f0}, {0x19190808, 0x08080808, 0xfefef0f0, 0xf0f0f0f0},
++    {0x1919082b, 0x08080808, 0xfefef0fe, 0xf0f0f0f0}, {0x19191919, 0x08080808, 0xfefefefe, 0xf0f0f0f0},
++    {0x19192b08, 0x08080808, 0xfefefef0, 0xf0f0f0f0}, {0x192b0819, 0x08080808, 0xfefef0fe, 0xf0f0f0f0},
++    {0x192b1908, 0x08080808, 0xfefefef0, 0xf0f0f0f0}, {0x2b080808, 0x08080808, 0xfef0f0f0, 0xf0f0f0f0},
++    {0x2b08082b, 0x08080808, 0xfef0f0fe, 0xf0f0f0f0}, {0x2b081919, 0x08080808, 0xfef0fefe, 0xf0f0f0f0},
++    {0x2b082b08, 0x08080808, 0xfef0fef0, 0xf0f0f0f0}, {0x2b190819, 0x08080808, 0xfefef0fe, 0xf0f0f0f0},
++    {0x2b191908, 0x08080808, 0xfefefef0, 0xf0f0f0f0}, {0x2b192b19, 0x08080808, 0xfefefefe, 0xf0f0f0f0},
++    {0x2b2b0808, 0x08080808, 0xfefef0f0, 0xf0f0f0f0}, {0x08080819, 0x08080819, 0xf0f0f0fe, 0xf0f0f0fe},
++    {0x08081908, 0x08080819, 0xf0f0fef0, 0xf0f0f0fe}, {0x0808192b, 0x08080819, 0xf0f0fefe, 0xf0f0f0fe},
++    {0x08082b19, 0x08080819, 0xf0f0fefe, 0xf0f0f0fe}, {0x08190808, 0x08080819, 0xf0fef0f0, 0xf0f0f0fe},
++    {0x0819082b, 0x08080819, 0xf0fef0fe, 0xf0f0f0fe}, {0x08191919, 0x08080819, 0xf0fefefe, 0xf0f0f0fe},
++    {0x08192b08, 0x08080819, 0xf0fefef0, 0xf0f0f0fe}, {0x08192b2b, 0x08080819, 0xf0fefefe, 0xf0f0f0fe},
++    {0x082b0819, 0x08080819, 0xf0fef0fe, 0xf0f0f0fe}, {0x082b1908, 0x08080819, 0xf0fefef0, 0xf0f0f0fe},
++    {0x19080808, 0x08080819, 0xfef0f0f0, 0xf0f0f0fe}, {0x1908082b, 0x08080819, 0xfef0f0fe, 0xf0f0f0fe},
++    {0x19081919, 0x08080819, 0xfef0fefe, 0xf0f0f0fe}, {0x19082b08, 0x08080819, 0xfef0fef0, 0xf0f0f0fe},
++    {0x19190819, 0x08080819, 0xfefef0fe, 0xf0f0f0fe}, {0x19191908, 0x08080819, 0xfefefef0, 0xf0f0f0fe},
++    {0x192b0808, 0x08080819, 0xfefef0f0, 0xf0f0f0fe}, {0x192b2b08, 0x08080819, 0xfefefef0, 0xf0f0f0fe},
++    {0x2b080819, 0x08080819, 0xfef0f0fe, 0xf0f0f0fe}, {0x2b081908, 0x08080819, 0xfef0fef0, 0xf0f0f0fe},
++    {0x2b190808, 0x08080819, 0xfefef0f0, 0xf0f0f0fe}, {0x08080808, 0x0808082b, 0xf0f0f0f0, 0xf0f0f0fe},
++    {0x0808082b, 0x0808082b, 0xf0f0f0fe, 0xf0f0f0fe}, {0x08081919, 0x0808082b, 0xf0f0fefe, 0xf0f0f0fe},
++    {0x08082b08, 0x0808082b, 0xf0f0fef0, 0xf0f0f0fe}, {0x08190819, 0x0808082b, 0xf0fef0fe, 0xf0f0f0fe},
++    {0x08191908, 0x0808082b, 0xf0fefef0, 0xf0f0f0fe}, {0x082b0808, 0x0808082b, 0xf0fef0f0, 0xf0f0f0fe},
++    {0x19080819, 0x0808082b, 0xfef0f0fe, 0xf0f0f0fe}, {0x19081908, 0x0808082b, 0xfef0fef0, 0xf0f0f0fe},
++    {0x19190808, 0x0808082b, 0xfefef0f0, 0xf0f0f0fe}, {0x19191919, 0x0808082b, 0xfefefefe, 0xf0f0f0fe},
++    {0x2b080808, 0x0808082b, 0xfef0f0f0, 0xf0f0f0fe}, {0x2b082b2b, 0x0808082b, 0xfef0fefe, 0xf0f0f0fe},
++    {0x08080819, 0x08081908, 0xf0f0f0fe, 0xf0f0fef0}, {0x08081908, 0x08081908, 0xf0f0fef0, 0xf0f0fef0},
++    {0x0808192b, 0x08081908, 0xf0f0fefe, 0xf0f0fef0}, {0x08082b19, 0x08081908, 0xf0f0fefe, 0xf0f0fef0},
++    {0x08190808, 0x08081908, 0xf0fef0f0, 0xf0f0fef0}, {0x0819082b, 0x08081908, 0xf0fef0fe, 0xf0f0fef0},
++    {0x08191919, 0x08081908, 0xf0fefefe, 0xf0f0fef0}, {0x08192b08, 0x08081908, 0xf0fefef0, 0xf0f0fef0},
++    {0x082b0819, 0x08081908, 0xf0fef0fe, 0xf0f0fef0}, {0x082b1908, 0x08081908, 0xf0fefef0, 0xf0f0fef0},
++    {0x19080808, 0x08081908, 0xfef0f0f0, 0xf0f0fef0}, {0x1908082b, 0x08081908, 0xfef0f0fe, 0xf0f0fef0},
++    {0x19081919, 0x08081908, 0xfef0fefe, 0xf0f0fef0}, {0x19082b08, 0x08081908, 0xfef0fef0, 0xf0f0fef0},
++    {0x19190819, 0x08081908, 0xfefef0fe, 0xf0f0fef0}, {0x19191908, 0x08081908, 0xfefefef0, 0xf0f0fef0},
++    {0x1919192b, 0x08081908, 0xfefefefe, 0xf0f0fef0}, {0x192b0808, 0x08081908, 0xfefef0f0, 0xf0f0fef0},
++    {0x2b080819, 0x08081908, 0xfef0f0fe, 0xf0f0fef0}, {0x2b081908, 0x08081908, 0xfef0fef0, 0xf0f0fef0},
++    {0x2b190808, 0x08081908, 0xfefef0f0, 0xf0f0fef0}, {0x08080808, 0x08081919, 0xf0f0f0f0, 0xf0f0fefe},
++    {0x0808082b, 0x08081919, 0xf0f0f0fe, 0xf0f0fefe}, {0x08081919, 0x08081919, 0xf0f0fefe, 0xf0f0fefe},
++    {0x08082b08, 0x08081919, 0xf0f0fef0, 0xf0f0fefe}, {0x08190819, 0x08081919, 0xf0fef0fe, 0xf0f0fefe},
++    {0x08191908, 0x08081919, 0xf0fefef0, 0xf0f0fefe}, {0x082b0808, 0x08081919, 0xf0fef0f0, 0xf0f0fefe},
++    {0x19080819, 0x08081919, 0xfef0f0fe, 0xf0f0fefe}, {0x19081908, 0x08081919, 0xfef0fef0, 0xf0f0fefe},
++    {0x19190808, 0x08081919, 0xfefef0f0, 0xf0f0fefe}, {0x192b0819, 0x08081919, 0xfefef0fe, 0xf0f0fefe},
++    {0x2b080808, 0x08081919, 0xfef0f0f0, 0xf0f0fefe}, {0x08080819, 0x0808192b, 0xf0f0f0fe, 0xf0f0fefe},
++    {0x08081908, 0x0808192b, 0xf0f0fef0, 0xf0f0fefe}, {0x08190808, 0x0808192b, 0xf0fef0f0, 0xf0f0fefe},
++    {0x082b192b, 0x0808192b, 0xf0fefefe, 0xf0f0fefe}, {0x19080808, 0x0808192b, 0xfef0f0f0, 0xf0f0fefe},
++    {0x1908082b, 0x0808192b, 0xfef0f0fe, 0xf0f0fefe}, {0x2b081908, 0x0808192b, 0xfef0fef0, 0xf0f0fefe},
++    {0x08080808, 0x08082b08, 0xf0f0f0f0, 0xf0f0fef0}, {0x0808082b, 0x08082b08, 0xf0f0f0fe, 0xf0f0fef0},
++    {0x08081919, 0x08082b08, 0xf0f0fefe, 0xf0f0fef0}, {0x08082b08, 0x08082b08, 0xf0f0fef0, 0xf0f0fef0},
++    {0x08082b2b, 0x08082b08, 0xf0f0fefe, 0xf0f0fef0}, {0x08190819, 0x08082b08, 0xf0fef0fe, 0xf0f0fef0},
++    {0x08191908, 0x08082b08, 0xf0fefef0, 0xf0f0fef0}, {0x082b0808, 0x08082b08, 0xf0fef0f0, 0xf0f0fef0},
++    {0x082b1919, 0x08082b08, 0xf0fefefe, 0xf0f0fef0}, {0x19080819, 0x08082b08, 0xfef0f0fe, 0xf0f0fef0},
++    {0x19081908, 0x08082b08, 0xfef0fef0, 0xf0f0fef0}, {0x19190808, 0x08082b08, 0xfefef0f0, 0xf0f0fef0},
++    {0x19192b08, 0x08082b08, 0xfefefef0, 0xf0f0fef0}, {0x2b080808, 0x08082b08, 0xfef0f0f0, 0xf0f0fef0},
++    {0x2b2b0808, 0x08082b08, 0xfefef0f0, 0xf0f0fef0}, {0x2b2b2b2b, 0x08082b08, 0xfefefefe, 0xf0f0fef0},
++    {0x08080819, 0x08082b19, 0xf0f0f0fe, 0xf0f0fefe}, {0x08081908, 0x08082b19, 0xf0f0fef0, 0xf0f0fefe},
++    {0x08190808, 0x08082b19, 0xf0fef0f0, 0xf0f0fefe}, {0x19080808, 0x08082b19, 0xfef0f0f0, 0xf0f0fefe},
++    {0x2b080819, 0x08082b19, 0xfef0f0fe, 0xf0f0fefe}, {0x2b082b19, 0x08082b19, 0xfef0fefe, 0xf0f0fefe},
++    {0x08080808, 0x08082b2b, 0xf0f0f0f0, 0xf0f0fefe}, {0x082b0808, 0x08082b2b, 0xf0fef0f0, 0xf0f0fefe},
++    {0x082b2b08, 0x08082b2b, 0xf0fefef0, 0xf0f0fefe}, {0x2b19192b, 0x08082b2b, 0xfefefefe, 0xf0f0fefe},
++    {0x2b2b0808, 0x08082b2b, 0xfefef0f0, 0xf0f0fefe}, {0x08080819, 0x08190808, 0xf0f0f0fe, 0xf0fef0f0},
++    {0x08081908, 0x08190808, 0xf0f0fef0, 0xf0fef0f0}, {0x0808192b, 0x08190808, 0xf0f0fefe, 0xf0fef0f0},
++    {0x08082b19, 0x08190808, 0xf0f0fefe, 0xf0fef0f0}, {0x08190808, 0x08190808, 0xf0fef0f0, 0xf0fef0f0},
++    {0x0819082b, 0x08190808, 0xf0fef0fe, 0xf0fef0f0}, {0x08191919, 0x08190808, 0xf0fefefe, 0xf0fef0f0},
++    {0x08192b08, 0x08190808, 0xf0fefef0, 0xf0fef0f0}, {0x082b0819, 0x08190808, 0xf0fef0fe, 0xf0fef0f0},
++    {0x082b1908, 0x08190808, 0xf0fefef0, 0xf0fef0f0}, {0x19080808, 0x08190808, 0xfef0f0f0, 0xf0fef0f0},
++    {0x1908082b, 0x08190808, 0xfef0f0fe, 0xf0fef0f0}, {0x19081919, 0x08190808, 0xfef0fefe, 0xf0fef0f0},
++    {0x19082b08, 0x08190808, 0xfef0fef0, 0xf0fef0f0}, {0x19190819, 0x08190808, 0xfefef0fe, 0xf0fef0f0},
++    {0x19191908, 0x08190808, 0xfefefef0, 0xf0fef0f0}, {0x192b0808, 0x08190808, 0xfefef0f0, 0xf0fef0f0},
++    {0x192b2b2b, 0x08190808, 0xfefefefe, 0xf0fef0f0}, {0x2b080819, 0x08190808, 0xfef0f0fe, 0xf0fef0f0},
++    {0x2b081908, 0x08190808, 0xfef0fef0, 0xf0fef0f0}, {0x2b190808, 0x08190808, 0xfefef0f0, 0xf0fef0f0},
++    {0x08080808, 0x08190819, 0xf0f0f0f0, 0xf0fef0fe}, {0x0808082b, 0x08190819, 0xf0f0f0fe, 0xf0fef0fe},
++    {0x08081919, 0x08190819, 0xf0f0fefe, 0xf0fef0fe}, {0x08082b08, 0x08190819, 0xf0f0fef0, 0xf0fef0fe},
++    {0x08190819, 0x08190819, 0xf0fef0fe, 0xf0fef0fe}, {0x08191908, 0x08190819, 0xf0fefef0, 0xf0fef0fe},
++    {0x082b0808, 0x08190819, 0xf0fef0f0, 0xf0fef0fe}, {0x19080819, 0x08190819, 0xfef0f0fe, 0xf0fef0fe},
++    {0x19081908, 0x08190819, 0xfef0fef0, 0xf0fef0fe}, {0x19190808, 0x08190819, 0xfefef0f0, 0xf0fef0fe},
++    {0x2b080808, 0x08190819, 0xfef0f0f0, 0xf0fef0fe}, {0x2b191908, 0x08190819, 0xfefefef0, 0xf0fef0fe},
++    {0x2b19192b, 0x08190819, 0xfefefefe, 0xf0fef0fe}, {0x08080819, 0x0819082b, 0xf0f0f0fe, 0xf0fef0fe},
++    {0x08081908, 0x0819082b, 0xf0f0fef0, 0xf0fef0fe}, {0x0808192b, 0x0819082b, 0xf0f0fefe, 0xf0fef0fe},
++    {0x08190808, 0x0819082b, 0xf0fef0f0, 0xf0fef0fe}, {0x19080808, 0x0819082b, 0xfef0f0f0, 0xf0fef0fe},
++    {0x192b0808, 0x0819082b, 0xfefef0f0, 0xf0fef0fe}, {0x08080808, 0x08191908, 0xf0f0f0f0, 0xf0fefef0},
++    {0x0808082b, 0x08191908, 0xf0f0f0fe, 0xf0fefef0}, {0x08081919, 0x08191908, 0xf0f0fefe, 0xf0fefef0},
++    {0x08082b08, 0x08191908, 0xf0f0fef0, 0xf0fefef0}, {0x08190819, 0x08191908, 0xf0fef0fe, 0xf0fefef0},
++    {0x08191908, 0x08191908, 0xf0fefef0, 0xf0fefef0}, {0x082b0808, 0x08191908, 0xf0fef0f0, 0xf0fefef0},
++    {0x19080819, 0x08191908, 0xfef0f0fe, 0xf0fefef0}, {0x19081908, 0x08191908, 0xfef0fef0, 0xf0fefef0},
++    {0x19082b19, 0x08191908, 0xfef0fefe, 0xf0fefef0}, {0x19190808, 0x08191908, 0xfefef0f0, 0xf0fefef0},
++    {0x192b1908, 0x08191908, 0xfefefef0, 0xf0fefef0}, {0x2b080808, 0x08191908, 0xfef0f0f0, 0xf0fefef0},
++    {0x08080819, 0x08191919, 0xf0f0f0fe, 0xf0fefefe}, {0x08081908, 0x08191919, 0xf0f0fef0, 0xf0fefefe},
++    {0x08190808, 0x08191919, 0xf0fef0f0, 0xf0fefefe}, {0x19080808, 0x08191919, 0xfef0f0f0, 0xf0fefefe},
++    {0x08080808, 0x0819192b, 0xf0f0f0f0, 0xf0fefefe}, {0x08191908, 0x0819192b, 0xf0fefef0, 0xf0fefefe},
++    {0x19082b19, 0x0819192b, 0xfef0fefe, 0xf0fefefe}, {0x08080819, 0x08192b08, 0xf0f0f0fe, 0xf0fefef0},
++    {0x08081908, 0x08192b08, 0xf0f0fef0, 0xf0fefef0}, {0x08190808, 0x08192b08, 0xf0fef0f0, 0xf0fefef0},
++    {0x0819082b, 0x08192b08, 0xf0fef0fe, 0xf0fefef0}, {0x19080808, 0x08192b08, 0xfef0f0f0, 0xf0fefef0},
++    {0x19191908, 0x08192b08, 0xfefefef0, 0xf0fefef0}, {0x2b08192b, 0x08192b08, 0xfef0fefe, 0xf0fefef0},
++    {0x08080808, 0x08192b19, 0xf0f0f0f0, 0xf0fefefe}, {0x08081919, 0x08192b19, 0xf0f0fefe, 0xf0fefefe},
++    {0x192b192b, 0x08192b19, 0xfefefefe, 0xf0fefefe}, {0x19190819, 0x08192b2b, 0xfefef0fe, 0xf0fefefe},
++    {0x2b2b2b19, 0x08192b2b, 0xfefefefe, 0xf0fefefe}, {0x08080808, 0x082b0808, 0xf0f0f0f0, 0xf0fef0f0},
++    {0x0808082b, 0x082b0808, 0xf0f0f0fe, 0xf0fef0f0}, {0x08081919, 0x082b0808, 0xf0f0fefe, 0xf0fef0f0},
++    {0x08082b08, 0x082b0808, 0xf0f0fef0, 0xf0fef0f0}, {0x08082b2b, 0x082b0808, 0xf0f0fefe, 0xf0fef0f0},
++    {0x08190819, 0x082b0808, 0xf0fef0fe, 0xf0fef0f0}, {0x08191908, 0x082b0808, 0xf0fefef0, 0xf0fef0f0},
++    {0x082b0808, 0x082b0808, 0xf0fef0f0, 0xf0fef0f0}, {0x19080819, 0x082b0808, 0xfef0f0fe, 0xf0fef0f0},
++    {0x19081908, 0x082b0808, 0xfef0fef0, 0xf0fef0f0}, {0x19190808, 0x082b0808, 0xfefef0f0, 0xf0fef0f0},
++    {0x2b080808, 0x082b0808, 0xfef0f0f0, 0xf0fef0f0}, {0x2b2b0808, 0x082b0808, 0xfefef0f0, 0xf0fef0f0},
++    {0x08080819, 0x082b0819, 0xf0f0f0fe, 0xf0fef0fe}, {0x08081908, 0x082b0819, 0xf0f0fef0, 0xf0fef0fe},
++    {0x08190808, 0x082b0819, 0xf0fef0f0, 0xf0fef0fe}, {0x19080808, 0x082b0819, 0xfef0f0f0, 0xf0fef0fe},
++    {0x19082b08, 0x082b0819, 0xfef0fef0, 0xf0fef0fe}, {0x192b1919, 0x082b0819, 0xfefefefe, 0xf0fef0fe},
++    {0x08080808, 0x082b082b, 0xf0f0f0f0, 0xf0fef0fe}, {0x082b082b, 0x082b082b, 0xf0fef0fe, 0xf0fef0fe},
++    {0x2b080808, 0x082b082b, 0xfef0f0f0, 0xf0fef0fe}, {0x2b2b2b08, 0x082b082b, 0xfefefef0, 0xf0fef0fe},
++    {0x08080819, 0x082b1908, 0xf0f0f0fe, 0xf0fefef0}, {0x08081908, 0x082b1908, 0xf0f0fef0, 0xf0fefef0},
++    {0x08190808, 0x082b1908, 0xf0fef0f0, 0xf0fefef0}, {0x082b2b19, 0x082b1908, 0xf0fefefe, 0xf0fefef0},
++    {0x19080808, 0x082b1908, 0xfef0f0f0, 0xf0fefef0}, {0x08080808, 0x082b1919, 0xf0f0f0f0, 0xf0fefefe},
++    {0x19080819, 0x082b1919, 0xfef0f0fe, 0xf0fefefe}, {0x1919082b, 0x082b1919, 0xfefef0fe, 0xf0fefefe},
++    {0x2b192b19, 0x082b1919, 0xfefefefe, 0xf0fefefe}, {0x08080819, 0x082b192b, 0xf0f0f0fe, 0xf0fefefe},
++    {0x08192b2b, 0x082b192b, 0xf0fefefe, 0xf0fefefe}, {0x2b2b192b, 0x082b192b, 0xfefefefe, 0xf0fefefe},
++    {0x08080808, 0x082b2b08, 0xf0f0f0f0, 0xf0fefef0}, {0x08082b08, 0x082b2b08, 0xf0f0fef0, 0xf0fefef0},
++    {0x08082b2b, 0x082b2b08, 0xf0f0fefe, 0xf0fefef0}, {0x082b0808, 0x082b2b08, 0xf0fef0f0, 0xf0fefef0},
++    {0x19191919, 0x082b2b08, 0xfefefefe, 0xf0fefef0}, {0x2b082b08, 0x082b2b08, 0xfef0fef0, 0xf0fefef0},
++    {0x2b2b082b, 0x082b2b08, 0xfefef0fe, 0xf0fefef0}, {0x192b2b08, 0x082b2b19, 0xfefefef0, 0xf0fefefe},
++    {0x2b190808, 0x082b2b19, 0xfefef0f0, 0xf0fefefe}, {0x08082b08, 0x082b2b2b, 0xf0f0fef0, 0xf0fefefe},
++    {0x082b0808, 0x082b2b2b, 0xf0fef0f0, 0xf0fefefe}, {0x2b08082b, 0x082b2b2b, 0xfef0f0fe, 0xf0fefefe},
++    {0x2b082b08, 0x082b2b2b, 0xfef0fef0, 0xf0fefefe}, {0x2b082b2b, 0x082b2b2b, 0xfef0fefe, 0xf0fefefe},
++    {0x08080819, 0x19080808, 0xf0f0f0fe, 0xfef0f0f0}, {0x08081908, 0x19080808, 0xf0f0fef0, 0xfef0f0f0},
++    {0x0808192b, 0x19080808, 0xf0f0fefe, 0xfef0f0f0}, {0x08082b19, 0x19080808, 0xf0f0fefe, 0xfef0f0f0},
++    {0x08190808, 0x19080808, 0xf0fef0f0, 0xfef0f0f0}, {0x0819082b, 0x19080808, 0xf0fef0fe, 0xfef0f0f0},
++    {0x08191919, 0x19080808, 0xf0fefefe, 0xfef0f0f0}, {0x08192b08, 0x19080808, 0xf0fefef0, 0xfef0f0f0},
++    {0x082b0819, 0x19080808, 0xf0fef0fe, 0xfef0f0f0}, {0x082b1908, 0x19080808, 0xf0fefef0, 0xfef0f0f0},
++    {0x19080808, 0x19080808, 0xfef0f0f0, 0xfef0f0f0}, {0x1908082b, 0x19080808, 0xfef0f0fe, 0xfef0f0f0},
++    {0x19081919, 0x19080808, 0xfef0fefe, 0xfef0f0f0}, {0x19082b08, 0x19080808, 0xfef0fef0, 0xfef0f0f0},
++    {0x19082b2b, 0x19080808, 0xfef0fefe, 0xfef0f0f0}, {0x19190819, 0x19080808, 0xfefef0fe, 0xfef0f0f0},
++    {0x19191908, 0x19080808, 0xfefefef0, 0xfef0f0f0}, {0x192b0808, 0x19080808, 0xfefef0f0, 0xfef0f0f0},
++    {0x192b1919, 0x19080808, 0xfefefefe, 0xfef0f0f0}, {0x2b080819, 0x19080808, 0xfef0f0fe, 0xfef0f0f0},
++    {0x2b081908, 0x19080808, 0xfef0fef0, 0xfef0f0f0}, {0x2b190808, 0x19080808, 0xfefef0f0, 0xfef0f0f0},
++    {0x08080808, 0x19080819, 0xf0f0f0f0, 0xfef0f0fe}, {0x0808082b, 0x19080819, 0xf0f0f0fe, 0xfef0f0fe},
++    {0x08081919, 0x19080819, 0xf0f0fefe, 0xfef0f0fe}, {0x08082b08, 0x19080819, 0xf0f0fef0, 0xfef0f0fe},
++    {0x08190819, 0x19080819, 0xf0fef0fe, 0xfef0f0fe}, {0x08191908, 0x19080819, 0xf0fefef0, 0xfef0f0fe},
++    {0x082b0808, 0x19080819, 0xf0fef0f0, 0xfef0f0fe}, {0x19080819, 0x19080819, 0xfef0f0fe, 0xfef0f0fe},
++    {0x19081908, 0x19080819, 0xfef0fef0, 0xfef0f0fe}, {0x19190808, 0x19080819, 0xfefef0f0, 0xfef0f0fe},
++    {0x2b080808, 0x19080819, 0xfef0f0f0, 0xfef0f0fe}, {0x2b081919, 0x19080819, 0xfef0fefe, 0xfef0f0fe},
++    {0x2b2b082b, 0x19080819, 0xfefef0fe, 0xfef0f0fe}, {0x08080819, 0x1908082b, 0xf0f0f0fe, 0xfef0f0fe},
++    {0x08081908, 0x1908082b, 0xf0f0fef0, 0xfef0f0fe}, {0x08190808, 0x1908082b, 0xf0fef0f0, 0xfef0f0fe},
++    {0x0819082b, 0x1908082b, 0xf0fef0fe, 0xfef0f0fe}, {0x082b2b19, 0x1908082b, 0xf0fefefe, 0xfef0f0fe},
++    {0x19080808, 0x1908082b, 0xfef0f0f0, 0xfef0f0fe}, {0x08080808, 0x19081908, 0xf0f0f0f0, 0xfef0fef0},
++    {0x0808082b, 0x19081908, 0xf0f0f0fe, 0xfef0fef0}, {0x08081919, 0x19081908, 0xf0f0fefe, 0xfef0fef0},
++    {0x08082b08, 0x19081908, 0xf0f0fef0, 0xfef0fef0}, {0x08190819, 0x19081908, 0xf0fef0fe, 0xfef0fef0},
++    {0x08191908, 0x19081908, 0xf0fefef0, 0xfef0fef0}, {0x08192b19, 0x19081908, 0xf0fefefe, 0xfef0fef0},
++    {0x082b0808, 0x19081908, 0xf0fef0f0, 0xfef0fef0}, {0x19080819, 0x19081908, 0xfef0f0fe, 0xfef0fef0},
++    {0x19081908, 0x19081908, 0xfef0fef0, 0xfef0fef0}, {0x19190808, 0x19081908, 0xfefef0f0, 0xfef0fef0},
++    {0x2b080808, 0x19081908, 0xfef0f0f0, 0xfef0fef0}, {0x2b191908, 0x19081908, 0xfefefef0, 0xfef0fef0},
++    {0x08080819, 0x19081919, 0xf0f0f0fe, 0xfef0fefe}, {0x08081908, 0x19081919, 0xf0f0fef0, 0xfef0fefe},
++    {0x08190808, 0x19081919, 0xf0fef0f0, 0xfef0fefe}, {0x082b1908, 0x19081919, 0xf0fefef0, 0xfef0fefe},
++    {0x19080808, 0x19081919, 0xfef0f0f0, 0xfef0fefe}, {0x2b192b2b, 0x19081919, 0xfefefefe, 0xfef0fefe},
++    {0x08080808, 0x1908192b, 0xf0f0f0f0, 0xfef0fefe}, {0x08082b2b, 0x1908192b, 0xf0f0fefe, 0xfef0fefe},
++    {0x19081908, 0x1908192b, 0xfef0fef0, 0xfef0fefe}, {0x19190808, 0x1908192b, 0xfefef0f0, 0xfef0fefe},
++    {0x08080819, 0x19082b08, 0xf0f0f0fe, 0xfef0fef0}, {0x08081908, 0x19082b08, 0xf0f0fef0, 0xfef0fef0},
++    {0x08190808, 0x19082b08, 0xf0fef0f0, 0xfef0fef0}, {0x19080808, 0x19082b08, 0xfef0f0f0, 0xfef0fef0},
++    {0x19081919, 0x19082b08, 0xfef0fefe, 0xfef0fef0}, {0x19191908, 0x19082b08, 0xfefefef0, 0xfef0fef0},
++    {0x192b082b, 0x19082b08, 0xfefef0fe, 0xfef0fef0}, {0x08080808, 0x19082b19, 0xf0f0f0f0, 0xfef0fefe},
++    {0x08190819, 0x19082b19, 0xf0fef0fe, 0xfef0fefe}, {0x19081908, 0x19082b19, 0xfef0fef0, 0xfef0fefe},
++    {0x19190808, 0x19082b19, 0xfefef0f0, 0xfef0fefe}, {0x192b2b19, 0x19082b19, 0xfefefefe, 0xfef0fefe},
++    {0x08081908, 0x19082b2b, 0xf0f0fef0, 0xfef0fefe}, {0x08080808, 0x19190808, 0xf0f0f0f0, 0xfefef0f0},
++    {0x0808082b, 0x19190808, 0xf0f0f0fe, 0xfefef0f0}, {0x08081919, 0x19190808, 0xf0f0fefe, 0xfefef0f0},
++    {0x08082b08, 0x19190808, 0xf0f0fef0, 0xfefef0f0}, {0x08190819, 0x19190808, 0xf0fef0fe, 0xfefef0f0},
++    {0x08191908, 0x19190808, 0xf0fefef0, 0xfefef0f0}, {0x082b0808, 0x19190808, 0xf0fef0f0, 0xfefef0f0},
++    {0x082b2b08, 0x19190808, 0xf0fefef0, 0xfefef0f0}, {0x19080819, 0x19190808, 0xfef0f0fe, 0xfefef0f0},
++    {0x19081908, 0x19190808, 0xfef0fef0, 0xfefef0f0}, {0x19190808, 0x19190808, 0xfefef0f0, 0xfefef0f0},
++    {0x2b080808, 0x19190808, 0xfef0f0f0, 0xfefef0f0}, {0x08080819, 0x19190819, 0xf0f0f0fe, 0xfefef0fe},
++    {0x08081908, 0x19190819, 0xf0f0fef0, 0xfefef0fe}, {0x08190808, 0x19190819, 0xf0fef0f0, 0xfefef0fe},
++    {0x08191919, 0x19190819, 0xf0fefefe, 0xfefef0fe}, {0x19080808, 0x19190819, 0xfef0f0f0, 0xfefef0fe},
++    {0x1908082b, 0x19190819, 0xfef0f0fe, 0xfefef0fe}, {0x08080808, 0x1919082b, 0xf0f0f0f0, 0xfefef0fe},
++    {0x19081908, 0x1919082b, 0xfef0fef0, 0xfefef0fe}, {0x2b2b2b2b, 0x1919082b, 0xfefefefe, 0xfefef0fe},
++    {0x08080819, 0x19191908, 0xf0f0f0fe, 0xfefefef0}, {0x08081908, 0x19191908, 0xf0f0fef0, 0xfefefef0},
++    {0x08190808, 0x19191908, 0xf0fef0f0, 0xfefefef0}, {0x082b0819, 0x19191908, 0xf0fef0fe, 0xfefefef0},
++    {0x19080808, 0x19191908, 0xfef0f0f0, 0xfefefef0}, {0x192b0808, 0x19191908, 0xfefef0f0, 0xfefefef0},
++    {0x2b080819, 0x19191908, 0xfef0f0fe, 0xfefefef0}, {0x2b2b0819, 0x19191908, 0xfefef0fe, 0xfefefef0},
++    {0x08080808, 0x19191919, 0xf0f0f0f0, 0xfefefefe}, {0x08082b08, 0x19191919, 0xf0f0fef0, 0xfefefefe},
++    {0x2b080808, 0x19191919, 0xfef0f0f0, 0xfefefefe}, {0x2b082b08, 0x19191919, 0xfef0fef0, 0xfefefefe},
++    {0x082b0819, 0x1919192b, 0xf0fef0fe, 0xfefefefe}, {0x192b2b08, 0x1919192b, 0xfefefef0, 0xfefefefe},
++    {0x2b2b0819, 0x1919192b, 0xfefef0fe, 0xfefefefe}, {0x08080808, 0x19192b08, 0xf0f0f0f0, 0xfefefef0},
++    {0x08191908, 0x19192b08, 0xf0fefef0, 0xfefefef0}, {0x19080819, 0x19192b08, 0xfef0f0fe, 0xfefefef0},
++    {0x19190808, 0x19192b08, 0xfefef0f0, 0xfefefef0}, {0x2b192b19, 0x19192b08, 0xfefefefe, 0xfefefef0},
++    {0x08192b2b, 0x19192b19, 0xf0fefefe, 0xfefefefe}, {0x19080808, 0x19192b19, 0xfef0f0f0, 0xfefefefe},
++    {0x1908082b, 0x19192b19, 0xfef0f0fe, 0xfefefefe}, {0x2b081919, 0x19192b2b, 0xfef0fefe, 0xfefefefe},
++    {0x08080819, 0x192b0808, 0xf0f0f0fe, 0xfefef0f0}, {0x08081908, 0x192b0808, 0xf0f0fef0, 0xfefef0f0},
++    {0x08190808, 0x192b0808, 0xf0fef0f0, 0xfefef0f0}, {0x19080808, 0x192b0808, 0xfef0f0f0, 0xfefef0f0},
++    {0x19191908, 0x192b0808, 0xfefefef0, 0xfefef0f0}, {0x192b082b, 0x192b0808, 0xfefef0fe, 0xfefef0f0},
++    {0x2b08192b, 0x192b0808, 0xfef0fefe, 0xfefef0f0}, {0x2b2b2b19, 0x192b0808, 0xfefefefe, 0xfefef0f0},
++    {0x08080808, 0x192b0819, 0xf0f0f0f0, 0xfefef0fe}, {0x082b1908, 0x192b082b, 0xf0fefef0, 0xfefef0fe},
++    {0x19082b2b, 0x192b082b, 0xfef0fefe, 0xfefef0fe}, {0x2b19082b, 0x192b082b, 0xfefef0fe, 0xfefef0fe},
++    {0x08080808, 0x192b1908, 0xf0f0f0f0, 0xfefefef0}, {0x0819192b, 0x192b1908, 0xf0fefefe, 0xfefefef0},
++    {0x08190808, 0x192b1919, 0xf0fef0f0, 0xfefefefe}, {0x19080808, 0x192b1919, 0xfef0f0f0, 0xfefefefe},
++    {0x19081919, 0x192b1919, 0xfef0fefe, 0xfefefefe}, {0x2b2b1908, 0x192b1919, 0xfefefef0, 0xfefefefe},
++    {0x08080819, 0x192b2b08, 0xf0f0f0fe, 0xfefefef0}, {0x192b2b2b, 0x192b2b08, 0xfefefefe, 0xfefefef0},
++    {0x082b1919, 0x192b2b19, 0xf0fefefe, 0xfefefefe}, {0x0808192b, 0x192b2b2b, 0xf0f0fefe, 0xfefefefe},
++    {0x19191908, 0x192b2b2b, 0xfefefef0, 0xfefefefe}, {0x192b082b, 0x192b2b2b, 0xfefef0fe, 0xfefefefe},
++    {0x08080808, 0x2b080808, 0xf0f0f0f0, 0xfef0f0f0}, {0x0808082b, 0x2b080808, 0xf0f0f0fe, 0xfef0f0f0},
++    {0x08081919, 0x2b080808, 0xf0f0fefe, 0xfef0f0f0}, {0x08082b08, 0x2b080808, 0xf0f0fef0, 0xfef0f0f0},
++    {0x08190819, 0x2b080808, 0xf0fef0fe, 0xfef0f0f0}, {0x08191908, 0x2b080808, 0xf0fefef0, 0xfef0f0f0},
++    {0x082b0808, 0x2b080808, 0xf0fef0f0, 0xfef0f0f0}, {0x082b2b2b, 0x2b080808, 0xf0fefefe, 0xfef0f0f0},
++    {0x19080819, 0x2b080808, 0xfef0f0fe, 0xfef0f0f0}, {0x19081908, 0x2b080808, 0xfef0fef0, 0xfef0f0f0},
++    {0x19190808, 0x2b080808, 0xfefef0f0, 0xfef0f0f0}, {0x2b080808, 0x2b080808, 0xfef0f0f0, 0xfef0f0f0},
++    {0x2b08082b, 0x2b080808, 0xfef0f0fe, 0xfef0f0f0}, {0x2b2b2b08, 0x2b080808, 0xfefefef0, 0xfef0f0f0},
++    {0x2b2b2b2b, 0x2b080808, 0xfefefefe, 0xfef0f0f0}, {0x08080819, 0x2b080819, 0xf0f0f0fe, 0xfef0f0fe},
++    {0x08081908, 0x2b080819, 0xf0f0fef0, 0xfef0f0fe}, {0x0808192b, 0x2b080819, 0xf0f0fefe, 0xfef0f0fe},
++    {0x08190808, 0x2b080819, 0xf0fef0f0, 0xfef0f0fe}, {0x19080808, 0x2b080819, 0xfef0f0f0, 0xfef0f0fe},
++    {0x19190819, 0x2b080819, 0xfefef0fe, 0xfef0f0fe}, {0x19192b19, 0x2b080819, 0xfefefefe, 0xfef0f0fe},
++    {0x08080808, 0x2b08082b, 0xf0f0f0f0, 0xfef0f0fe}, {0x082b0808, 0x2b08082b, 0xf0fef0f0, 0xfef0f0fe},
++    {0x2b080808, 0x2b08082b, 0xfef0f0f0, 0xfef0f0fe}, {0x2b08082b, 0x2b08082b, 0xfef0f0fe, 0xfef0f0fe},
++    {0x2b2b0808, 0x2b08082b, 0xfefef0f0, 0xfef0f0fe}, {0x2b2b2b08, 0x2b08082b, 0xfefefef0, 0xfef0f0fe},
++    {0x08080819, 0x2b081908, 0xf0f0f0fe, 0xfef0fef0}, {0x08081908, 0x2b081908, 0xf0f0fef0, 0xfef0fef0},
++    {0x08190808, 0x2b081908, 0xf0fef0f0, 0xfef0fef0}, {0x0819082b, 0x2b081908, 0xf0fef0fe, 0xfef0fef0},
++    {0x08191919, 0x2b081908, 0xf0fefefe, 0xfef0fef0}, {0x19080808, 0x2b081908, 0xfef0f0f0, 0xfef0fef0},
++    {0x192b0808, 0x2b081908, 0xfefef0f0, 0xfef0fef0}, {0x2b082b19, 0x2b081908, 0xfef0fefe, 0xfef0fef0},
++    {0x08080808, 0x2b081919, 0xf0f0f0f0, 0xfef0fefe}, {0x19081908, 0x2b081919, 0xfef0fef0, 0xfef0fefe},
++    {0x2b2b1919, 0x2b081919, 0xfefefefe, 0xfef0fefe}, {0x08192b08, 0x2b08192b, 0xf0fefef0, 0xfef0fefe},
++    {0x192b2b2b, 0x2b08192b, 0xfefefefe, 0xfef0fefe}, {0x08080808, 0x2b082b08, 0xf0f0f0f0, 0xfef0fef0},
++    {0x08082b08, 0x2b082b08, 0xf0f0fef0, 0xfef0fef0}, {0x082b1919, 0x2b082b08, 0xf0fefefe, 0xfef0fef0},
++    {0x19192b2b, 0x2b082b08, 0xfefefefe, 0xfef0fef0}, {0x2b080808, 0x2b082b08, 0xfef0f0f0, 0xfef0fef0},
++    {0x2b08082b, 0x2b082b08, 0xfef0f0fe, 0xfef0fef0}, {0x2b2b2b08, 0x2b082b08, 0xfefefef0, 0xfef0fef0},
++    {0x0808192b, 0x2b082b19, 0xf0f0fefe, 0xfef0fefe}, {0x082b082b, 0x2b082b2b, 0xf0fef0fe, 0xfef0fefe},
++    {0x2b080808, 0x2b082b2b, 0xfef0f0f0, 0xfef0fefe}, {0x2b082b08, 0x2b082b2b, 0xfef0fef0, 0xfef0fefe},
++    {0x2b19192b, 0x2b082b2b, 0xfefefefe, 0xfef0fefe}, {0x2b2b2b08, 0x2b082b2b, 0xfefefef0, 0xfef0fefe},
++    {0x08080819, 0x2b190808, 0xf0f0f0fe, 0xfefef0f0}, {0x08081908, 0x2b190808, 0xf0f0fef0, 0xfefef0f0},
++    {0x08190808, 0x2b190808, 0xf0fef0f0, 0xfefef0f0}, {0x19080808, 0x2b190808, 0xfef0f0f0, 0xfefef0f0},
++    {0x1919192b, 0x2b190808, 0xfefefefe, 0xfefef0f0}, {0x2b081908, 0x2b190808, 0xfef0fef0, 0xfefef0f0},
++    {0x08080808, 0x2b190819, 0xf0f0f0f0, 0xfefef0fe}, {0x082b082b, 0x2b190819, 0xf0fef0fe, 0xfefef0fe},
++    {0x192b1908, 0x2b190819, 0xfefefef0, 0xfefef0fe}, {0x1919192b, 0x2b19082b, 0xfefefefe, 0xfefef0fe},
++    {0x2b082b19, 0x2b19082b, 0xfef0fefe, 0xfefef0fe}, {0x08080808, 0x2b191908, 0xf0f0f0f0, 0xfefefef0},
++    {0x08081919, 0x2b191908, 0xf0f0fefe, 0xfefefef0}, {0x19081908, 0x2b191908, 0xfef0fef0, 0xfefefef0},
++    {0x19190808, 0x2b191908, 0xfefef0f0, 0xfefefef0}, {0x19192b08, 0x2b191908, 0xfefefef0, 0xfefefef0},
++    {0x082b2b19, 0x2b191919, 0xf0fefefe, 0xfefefefe}, {0x2b190808, 0x2b191919, 0xfefef0f0, 0xfefefefe},
++    {0x2b19082b, 0x2b191919, 0xfefef0fe, 0xfefefefe}, {0x19080819, 0x2b19192b, 0xfef0f0fe, 0xfefefefe},
++    {0x19190819, 0x2b192b08, 0xfefef0fe, 0xfefefef0}, {0x2b2b192b, 0x2b192b08, 0xfefefefe, 0xfefefef0},
++    {0x19082b19, 0x2b192b19, 0xfef0fefe, 0xfefefefe}, {0x08191919, 0x2b192b2b, 0xf0fefefe, 0xfefefefe},
++    {0x192b0808, 0x2b192b2b, 0xfefef0f0, 0xfefefefe}, {0x08080808, 0x2b2b0808, 0xf0f0f0f0, 0xfefef0f0},
++    {0x0808082b, 0x2b2b0808, 0xf0f0f0fe, 0xfefef0f0}, {0x08082b08, 0x2b2b0808, 0xf0f0fef0, 0xfefef0f0},
++    {0x08082b2b, 0x2b2b0808, 0xf0f0fefe, 0xfefef0f0}, {0x082b0808, 0x2b2b0808, 0xf0fef0f0, 0xfefef0f0},
++    {0x082b2b2b, 0x2b2b0808, 0xf0fefefe, 0xfefef0f0}, {0x2b2b0808, 0x2b2b0808, 0xfefef0f0, 0xfefef0f0},
++    {0x19190819, 0x2b2b0819, 0xfefef0fe, 0xfefef0fe}, {0x19192b19, 0x2b2b0819, 0xfefefefe, 0xfefef0fe},
++    {0x2b2b192b, 0x2b2b0819, 0xfefefefe, 0xfefef0fe}, {0x08080808, 0x2b2b082b, 0xf0f0f0f0, 0xfefef0fe},
++    {0x0808082b, 0x2b2b082b, 0xf0f0f0fe, 0xfefef0fe}, {0x08082b08, 0x2b2b082b, 0xf0f0fef0, 0xfefef0fe},
++    {0x082b2b2b, 0x2b2b082b, 0xf0fefefe, 0xfefef0fe}, {0x2b080808, 0x2b2b082b, 0xfef0f0f0, 0xfefef0fe},
++    {0x2b2b0808, 0x2b2b082b, 0xfefef0f0, 0xfefef0fe}, {0x19080808, 0x2b2b1908, 0xfef0f0f0, 0xfefefef0},
++    {0x2b191919, 0x2b2b1908, 0xfefefefe, 0xfefefef0}, {0x192b1919, 0x2b2b192b, 0xfefefefe, 0xfefefefe},
++    {0x2b192b08, 0x2b2b192b, 0xfefefef0, 0xfefefefe}, {0x08082b2b, 0x2b2b2b08, 0xf0f0fefe, 0xfefefef0},
++    {0x082b0808, 0x2b2b2b08, 0xf0fef0f0, 0xfefefef0}, {0x082b082b, 0x2b2b2b08, 0xf0fef0fe, 0xfefefef0},
++    {0x082b2b08, 0x2b2b2b08, 0xf0fefef0, 0xfefefef0}, {0x2b2b0808, 0x2b2b2b08, 0xfefef0f0, 0xfefefef0},
++    {0x2b2b2b08, 0x2b2b2b08, 0xfefefef0, 0xfefefef0}, {0x08081908, 0x2b2b2b19, 0xf0f0fef0, 0xfefefefe},
++    {0x2b081908, 0x2b2b2b19, 0xfef0fef0, 0xfefefefe}, {0x2b08192b, 0x2b2b2b19, 0xfef0fefe, 0xfefefefe},
++    {0x082b2b08, 0x2b2b2b2b, 0xf0fefef0, 0xfefefefe}, {0x082b2b2b, 0x2b2b2b2b, 0xf0fefefe, 0xfefefefe},
++    {0x2b190819, 0x2b2b2b2b, 0xfefef0fe, 0xfefefefe}, {0x2b2b2b2b, 0x2b2b2b2b, 0xfefefefe, 0xfefefefe},
++};
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 3d94083..fca478a 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -30,10 +30,12 @@ static constexpr __host__ __device__ int mmq_few_unit_size_of() {
+ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type) {
+     switch (type) {
+         case GGML_TYPE_Q8_0:    return mmq_few_unit_size_of<GGML_TYPE_Q8_0>();
++        case GGML_TYPE_Q2_K:    return mmq_few_unit_size_of<GGML_TYPE_Q2_K>();
+         case GGML_TYPE_Q3_K:    return mmq_few_unit_size_of<GGML_TYPE_Q3_K>();
+         case GGML_TYPE_Q4_K:    return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
+         case GGML_TYPE_Q5_K:    return mmq_few_unit_size_of<GGML_TYPE_Q5_K>();
+         case GGML_TYPE_Q6_K:    return mmq_few_unit_size_of<GGML_TYPE_Q6_K>();
++        case GGML_TYPE_IQ2_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ2_XS>();
+         case GGML_TYPE_IQ3_S:   return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
+         case GGML_TYPE_IQ4_NL:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
+         case GGML_TYPE_IQ4_XS:  return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
+@@ -87,8 +89,8 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
+ 
+ // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
+ static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
+-    return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+-           type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4;
++    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
++           type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4;
+ }
+ 
+ // The MUL_MAT_ID src1 quantizer keeps the natural value order, the NVFP4 decoder needs the nvfp4 order (see quantize_mmq_few_q8_1).
+@@ -418,6 +420,101 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q3_K(const char * const (
+     mmq_few_add_scaled(sum, d, sum_d);
+ }
+ 
++// Q2_K has a scale and a min per 16 values. The src1 sums of 16 values for the mins come from MMAs with src0 values of 1.
++template <int ncg>
++static __device__ __forceinline__ void mmq_few_vec_dot_q2_K(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
++    const int t = threadIdx.x % 4;
++    const int ones[2] = {0x01010101, 0x01010101};
++
++    float d[2];
++    float dmin[2];
++#pragma unroll
++    for (int r = 0; r < 2; ++r) {
++        const float2 dm = __half22float2(((const block_q2_K *) x[r])->dm);
++        d[r]    = dm.x;
++        dmin[r] = dm.y;
++    }
++
++    float sum_d[ncg][4] = {{0.0f}};
++    float sum_m[ncg][4] = {{0.0f}};
++#pragma unroll
++    for (int n = 0; n < 2; ++n) {
++        int qs[2][2];
++#pragma unroll
++        for (int r = 0; r < 2; ++r) {
++            const block_q2_K * bx = (const block_q2_K *) x[r];
++            qs[r][0] = get_int_b4(bx->qs + 32*n,      t);
++            qs[r][1] = get_int_b4(bx->qs + 32*n + 16, t);
++        }
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int s = 4*n + j;
++            int lo[2];
++            int hi[2];
++            int sc_lo[2];
++            int sc_hi[2];
++            int mn_lo[2];
++            int mn_hi[2];
++#pragma unroll
++            for (int r = 0; r < 2; ++r) {
++                const block_q2_K * bx = (const block_q2_K *) x[r];
++                lo[r] = (qs[r][0] >> (2*j)) & 0x03030303;
++                hi[r] = (qs[r][1] >> (2*j)) & 0x03030303;
++                sc_lo[r] = bx->scales[2*s + 0] & 0x0F;
++                sc_hi[r] = bx->scales[2*s + 1] & 0x0F;
++                mn_lo[r] = bx->scales[2*s + 0] >> 4;
++                mn_hi[r] = bx->scales[2*s + 1] >> 4;
++            }
++            mmq_few_mma_k16_add<GGML_TYPE_Q2_K>(lo,   hi,   sc_lo, sc_hi, yf, s, sum_d);
++            mmq_few_mma_k16_add<GGML_TYPE_Q2_K>(ones, ones, mn_lo, mn_hi, yf, s, sum_m);
++        }
++    }
++#pragma unroll
++    for (int c = 0; c < ncg; ++c) {
++#pragma unroll
++        for (int l = 0; l < 4; ++l) {
++            sum[c][l] += d[l/2]*sum_d[c][l] - dmin[l/2]*sum_m[c][l];
++        }
++    }
++}
++
++// IQ2_XS has a scale per 16 values and grid entries of 8 values: a lane uses half t%2 of the entries t/2 and 2 + t/2 of a sub-block.
++template <int ncg>
++static __device__ __forceinline__ void mmq_few_vec_dot_iq2_xs(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
++    const int      t         = threadIdx.x % 4;
++    const uint32_t sign_bits = t % 2 == 0 ? 0x08040201 : 0x80402010;
++    const int    * grid      = (const int *) iq2xs_grid + t % 2;
++
++    float d[2];
++#pragma unroll
++    for (int r = 0; r < 2; ++r) {
++        d[r] = 0.125f*__half2float(((const block_iq2_xs *) x[r])->d);
++    }
++
++    float sum_d[ncg][4] = {{0.0f}};
++#pragma unroll
++    for (int s = 0; s < 8; ++s) {
++        int lo[2];
++        int hi[2];
++        int sc_lo[2];
++        int sc_hi[2];
++#pragma unroll
++        for (int r = 0; r < 2; ++r) {
++            const block_iq2_xs * bx = (const block_iq2_xs *) x[r];
++            const int q_lo = bx->qs[4*s + t/2 + 0]; // 9 bit grid index, 7 bit signs
++            const int q_hi = bx->qs[4*s + t/2 + 2];
++            const int mask_lo = __vcmpne4(unpack_ksigns(q_lo >> 9) & sign_bits, 0);
++            const int mask_hi = __vcmpne4(unpack_ksigns(q_hi >> 9) & sign_bits, 0);
++            lo[r] = __vsub4(grid[2*(q_lo & 0x1FF)] ^ mask_lo, mask_lo);
++            hi[r] = __vsub4(grid[2*(q_hi & 0x1FF)] ^ mask_hi, mask_hi);
++            sc_lo[r] = 2*(bx->scales[s] & 0x0F) + 1;
++            sc_hi[r] = 2*(bx->scales[s] >> 4)   + 1;
++        }
++        mmq_few_mma_k16_add<GGML_TYPE_IQ2_XS>(lo, hi, sc_lo, sc_hi, yf, s, sum_d);
++    }
++    mmq_few_add_scaled(sum, d, sum_d);
++}
++
+ template <int ncg>
+ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+     const int t = threadIdx.x % 4;
+@@ -661,6 +758,10 @@ template <ggml_type type, int ncg>
+ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
+     if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
+         mmq_few_vec_dot_q8_0_iq4_nl<type, ncg>(x, yf, sum);
++    } else if constexpr (type == GGML_TYPE_Q2_K) {
++        mmq_few_vec_dot_q2_K<ncg>(x, yf, sum);
++    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
++        mmq_few_vec_dot_iq2_xs<ncg>(x, yf, sum);
+     } else if constexpr (type == GGML_TYPE_Q3_K) {
+         mmq_few_vec_dot_q3_K<ncg>(x, yf, sum);
+     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+@@ -1553,6 +1654,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+         case GGML_TYPE_Q8_0:
+             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q8_0>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+             break;
++        case GGML_TYPE_Q2_K:
++            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q2_K>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
++            break;
+         case GGML_TYPE_Q3_K:
+             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q3_K>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+             break;
+@@ -1565,6 +1669,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+         case GGML_TYPE_Q6_K:
+             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+             break;
++        case GGML_TYPE_IQ2_XS:
++            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ2_XS>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
++            break;
+         case GGML_TYPE_IQ3_S:
+             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ3_S>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+             break;
+@@ -1639,6 +1746,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+         return get_mmvq_mmid_max_batch(type, cc) + 1;
+     }
+     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
++        case GGML_TYPE_Q2_K:   return 3;
++        case GGML_TYPE_IQ2_XS: return 3;
+         case GGML_TYPE_Q3_K:   return 3;
+         case GGML_TYPE_Q5_K:   return 3;
+         case GGML_TYPE_Q4_K:   return 4;
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols2_8.cu
+new file mode 100644
+index 0000000..d8e8fa4
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q4_0-q4_0-ncols2_8.cu
+@@ -0,0 +1,3 @@
++#include "../fattn-mma-f16.cuh"
++
++DECL_FATTN_MMA_QUANT_CASES(, GGML_TYPE_Q4_0);
+diff --git a/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols2_8.cu b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols2_8.cu
+new file mode 100644
+index 0000000..4604c6c
+--- /dev/null
++++ b/ggml/src/ggml-cuda/template-instances/fattn-mma-f16-instance-q8_0-q8_0-ncols2_8.cu
+@@ -0,0 +1,3 @@
++#include "../fattn-mma-f16.cuh"
++
++DECL_FATTN_MMA_QUANT_CASES(, GGML_TYPE_Q8_0);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index ab2bafb..aee5a3c 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14752,6 +14752,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // CUDA few-row MMQ: 1 to 3 column groups, 16 and 32 row tiles, a partial tile and the row lengths of a 30B model.
++    for (ggml_type type_a : { GGML_TYPE_Q2_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S }) {
++        for (int n : { 3, 5, 8, 9, 16, 17, 24 }) {
++            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1023, n,  4096, { 1, 1 }, { 1, 1 }));
++            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 6656, n,  6656, { 1, 1 }, { 1, 1 }));
++            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 6656, n, 19968, { 1, 1 }, { 1, 1 }));
++        }
++    }
++
+     // The SYCL backend picks between one and two output rows per subgroup by row count when there
+     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
+     // sides of that boundary, including an odd row count above it for the row-pair tail.
+-- 
+2.56.1.windows.2
+

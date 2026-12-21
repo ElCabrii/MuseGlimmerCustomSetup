@@ -1,0 +1,617 @@
+From 83ae62e1faac3911798bdb30cc790ad86ddf0c12 Mon Sep 17 00:00:00 2001
+From: ElCabrii <144121693+ElCabrii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:56:48 +0100
+Subject: [PATCH 7/7] cuda: the op that computes the src1 of repacked mat-muls
+ also quantizes it (norm chains, sigmoid, SwiGLU)
+
+---
+ ggml/src/ggml-cuda/fusion.cu    | 161 +++++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/mmq-few.cu   |  57 ++++++-----
+ ggml/src/ggml-cuda/mmq-few.cuh  |   8 +-
+ ggml/src/ggml-cuda/quantize.cu  | 129 +++++++++++++++++++++++++
+ ggml/src/ggml-cuda/quantize.cuh |  25 +++++
+ tests/test-backend-ops.cpp      |  80 ++++++++++++++++
+ 6 files changed, 429 insertions(+), 31 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index d37c6b4..a1f8334 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -11,6 +11,7 @@
+ #include "mmvq.cuh"
+ #include "moe-weighted-reduction.cuh"
+ #include "norm.cuh"
++#include "quantize.cuh"
+ #include "rope.cuh"
+ #include "snake.cuh"
+ #include "softcap.cuh"
+@@ -2646,13 +2647,12 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+     return idxs[3] - i;
+ }
+ 
+-// try and fuse nodes and return the number of nodes to skip
+-// neighboring mat-muls of repacked weights with the same src1 run as one kernel
+-static int ggml_cuda_try_fuse_mul_mat_direct(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+-    ggml_tensor * nodes[MMQ_DIRECT_NMAT] = { cgraph->nodes[i] };
++// Neighboring mat-muls of repacked weights with the same src1 run as one kernel. Starts with node i, returns the index of the last one.
++static int ggml_cuda_gather_mul_mat_direct(const ggml_cgraph * cgraph, int i, ggml_tensor * (&nodes)[MMQ_DIRECT_NMAT], int & n) {
++    nodes[0] = cgraph->nodes[i];
+     const ggml_tensor * src1 = nodes[0]->src[1];
+-    int n    = 1;
+     int last = i;
++    n = 1;
+     for (int j = i + 1; j < cgraph->n_nodes && n < MMQ_DIRECT_NMAT; ++j) {
+         ggml_tensor * node = cgraph->nodes[j];
+         if (ggml_cuda_is_view_or_noop(node)) {
+@@ -2672,13 +2672,164 @@ static int ggml_cuda_try_fuse_mul_mat_direct(ggml_backend_cuda_context * cuda_ct
+         nodes[n++] = node;
+         last       = j;
+     }
++    return last;
++}
++
++static int ggml_cuda_try_fuse_mul_mat_direct(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    ggml_tensor * nodes[MMQ_DIRECT_NMAT];
++    int n;
++    const int last = ggml_cuda_gather_mul_mat_direct(cgraph, i, nodes, n);
+     if (n > 1) {
+         ggml_cuda_mul_mat_q_direct(*cuda_ctx, nodes, n);
+     }
+     return last - i;
+ }
+ 
++// The op that computes the src1 of mat-muls with repacked weights also quantizes it:
++//   [RMS_NORM -> MUL -> ADD ->] RMS_NORM -> MUL, SIGMOID -> MUL or SWIGLU, then the mat-muls.
++// Env GGML_CUDA_DIRECT_FUSE=0 turns it off.
++static int ggml_cuda_try_fuse_direct_src1(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static const bool enabled = getenv("GGML_CUDA_DIRECT_FUSE") == nullptr || atoi(getenv("GGML_CUDA_DIRECT_FUSE")) != 0;
++    const ggml_tensor * node = cgraph->nodes[i];
++    if (!enabled || !cuda_ctx->mmq_stream_buf || cuda_ctx->curr_stream_no != 0 || (node->op != GGML_OP_RMS_NORM && node->op != GGML_OP_UNARY && node->op != GGML_OP_GLU)) {
++        return 0;
++    }
++
++    auto next = [&](int j) {
++        do {
++            ++j;
++        } while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]));
++        return j;
++    };
++    auto is_op = [&](const int j, const ggml_op op) {
++        return j < cgraph->n_nodes && cgraph->nodes[j]->op == op && (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE);
++    };
++    auto is_plain = [&](const ggml_tensor * t) {
++        return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_are_same_shape(t, node) && ggml_cuda_is_aligned(t, 16);
++    };
++    // the src of node b that is not node a
++    auto other_src = [&](const ggml_tensor * b, const ggml_tensor * a) -> const ggml_tensor * {
++        return b->src[0] == a ? b->src[1] : (b->src[1] == a ? b->src[0] : nullptr);
++    };
++    // RMS_NORM -> MUL with a row of weights at j and j + 1
++    auto match_norm = [&](const int j, const float *& w, float & eps) {
++        if (!is_op(j, GGML_OP_RMS_NORM) || !is_op(j + 1, GGML_OP_MUL) || !ggml_node_has_n_uses(cgraph, j, 1)) {
++            return false;
++        }
++        const ggml_tensor * weight = other_src(cgraph->nodes[j + 1], cgraph->nodes[j]);
++        if (!weight || weight->type != GGML_TYPE_F32 || weight->ne[0] != node->ne[0] || ggml_nrows(weight) != 1 || !ggml_is_contiguous(weight) ||
++                !ggml_cuda_is_aligned(weight, 16) || !is_plain(cgraph->nodes[j]->src[0]) || !is_plain(cgraph->nodes[j]) || !is_plain(cgraph->nodes[j + 1])) {
++            return false;
++        }
++        w   = (const float *) weight->data;
++        eps = ggml_get_op_params_f32(cgraph->nodes[j], 0);
++        return true;
++    };
++
++    const ggml_tensor * in[2]  = {}; // read by the kernel, row by row
++    const ggml_tensor * sum    = nullptr;
++    quantize_mmq_few_norm_src src = {};
++    int  iy      = -1; // the node that is src1
++    bool sigmoid = false;
++
++    if (node->ne[2] != 1 || node->ne[3] != 1 || node->ne[0] % QK_K != 0) {
++        return 0;
++    }
++    if (node->op == GGML_OP_RMS_NORM) {
++        if (node->ne[0] > QUANTIZE_MMQ_FEW_NORM_MAX_NCOLS || !match_norm(i, src.w, src.eps)) {
++            return 0;
++        }
++        in[0] = node->src[0];
++        src.x = (const float *) in[0]->data;
++        iy    = i + 1;
++        if (is_op(i + 2, GGML_OP_ADD) && ggml_node_has_n_uses(cgraph, i + 1, 1)) {
++            const int j = next(i + 2);
++            sum   = cgraph->nodes[i + 2];
++            in[1] = other_src(sum, cgraph->nodes[i + 1]);
++            src.w_res   = src.w;
++            src.eps_res = src.eps;
++            if (!is_plain(in[1]) || !is_plain(sum) || !match_norm(j, src.w, src.eps) || cgraph->nodes[j]->src[0] != sum) {
++                return 0;
++            }
++            src.res = (const float *) in[1]->data;
++            src.sum = (float *) sum->data;
++            iy      = j + 1;
++        }
++    } else if (node->op == GGML_OP_UNARY) {
++        if (ggml_get_unary_op(node) != GGML_UNARY_OP_SIGMOID || !is_op(i, GGML_OP_UNARY) || !is_op(i + 1, GGML_OP_MUL) || !ggml_node_has_n_uses(cgraph, i, 1)) {
++            return 0;
++        }
++        in[0]   = node->src[0];
++        in[1]   = other_src(cgraph->nodes[i + 1], node);
++        iy      = i + 1;
++        sigmoid = true;
++    } else {
++        if (ggml_get_glu_op(node) != GGML_GLU_OP_SWIGLU || !node->src[1]) {
++            return 0;
++        }
++        in[0] = node->src[0];
++        in[1] = node->src[1];
++        iy    = i;
++    }
++    if (node->op != GGML_OP_RMS_NORM && (!is_plain(in[0]) || !is_plain(in[1]))) {
++        return 0;
++    }
++
++    ggml_tensor * y = cgraph->nodes[iy];
++    int last = next(iy);
++    if (!is_plain(y) || !is_op(last, GGML_OP_MUL_MAT) || cgraph->nodes[last]->src[1] != y || !ggml_cuda_is_repacked(cgraph->nodes[last]->src[0])) {
++        return 0;
++    }
++    ggml_tensor * nodes[MMQ_DIRECT_NMAT];
++    int n;
++    last = ggml_cuda_gather_mul_mat_direct(cgraph, last, nodes, n);
++
++    // then maybe one with other weights (V)
++    ggml_tensor * node_ds4 = nullptr;
++    if (const int j = next(last); is_op(j, GGML_OP_MUL_MAT) && cgraph->nodes[j]->src[1] == y && !ggml_cuda_is_repacked(cgraph->nodes[j]->src[0]) &&
++            ggml_cuda_mmq_few_takes_q_ds4(*cuda_ctx, cgraph->nodes[j])) {
++        node_ds4 = cgraph->nodes[j];
++        last     = j;
++    }
++    const bool write_y = !ggml_node_has_n_uses(cgraph, iy, n + (node_ds4 != nullptr));
++
++    // every row is read before it is written, but the rows run at the same time
++    for (const ggml_tensor * out : { sum, write_y ? (const ggml_tensor *) y : nullptr }) {
++        for (const ggml_tensor * t : in) {
++            if (out && t && out->data != t->data && ggml_cuda_tensors_overlap(out, t)) {
++                return 0;
++            }
++        }
++    }
++    if (sum && write_y && ggml_cuda_tensors_overlap(sum, y)) {
++        return 0;
++    }
++
++    const int64_t q_size = y->ne[0]/QK_K*((y->ne[1] + MMQ_FEW_NCOLS - 1)/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
++    ggml_cuda_pool_alloc<int4> q_d4(cuda_ctx->pool(), q_size);
++    ggml_cuda_pool_alloc<int4> q_ds4(cuda_ctx->pool());
++    if (node_ds4) {
++        q_ds4.alloc(q_size);
++    }
++    const quantize_mmq_few_dst dst = { write_y ? (float *) y->data : nullptr, q_d4.get(), node_ds4 ? q_ds4.get() : nullptr, (int) y->ne[0], (int) y->ne[1] };
++    if (node->op == GGML_OP_RMS_NORM) {
++        quantize_mmq_few_norm_cuda(src, dst, cuda_ctx->stream());
++    } else {
++        quantize_mmq_few_gated_cuda((const float *) in[0]->data, (const float *) in[1]->data, sigmoid, dst, cuda_ctx->stream());
++    }
++    ggml_cuda_mul_mat_q_direct(*cuda_ctx, nodes, n, q_d4.get());
++    if (node_ds4) {
++        ggml_cuda_mul_mat_q_few(*cuda_ctx, node_ds4->src[0], y, nullptr, node_ds4, nullptr, q_ds4.get());
++    }
++    return last - i;
++}
++
++// try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (int n = ggml_cuda_try_fuse_direct_src1(cuda_ctx, cgraph, i)) {
++        return n;
++    }
++
+     // no other fusion can read repacked weights
+     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && ggml_cuda_is_repacked(cgraph->nodes[i]->src[0])) {
+         return ggml_cuda_try_fuse_mul_mat_direct(cuda_ctx, cgraph, i);
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 7ecb0f1..5e44dae 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -2283,7 +2283,14 @@ void ggml_cuda_repack_weights(ggml_backend_cuda_context & ctx, const ggml_cgraph
+     GGML_LOG_INFO("%s: repacked %zu weights, %.1f MiB\n", __func__, todo.size(), nbytes/1024.0/1024.0);
+ }
+ 
+-void ggml_cuda_mul_mat_q_direct(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
++bool ggml_cuda_mmq_few_takes_q_ds4(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
++    const ggml_tensor * src0 = node->src[0];
++    return node->op == GGML_OP_MUL_MAT && node->type == GGML_TYPE_F32 && src0->nb[0] == ggml_type_size(src0->type) &&
++        ctx.mmq_stream_buf && mmq_stream_use(src0, node->src[1], nullptr, ggml_cuda_info().devices[ctx.device].cc) && !ggml_get_src_scale(node, 0) &&
++        mmq_few_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_DS4 && mmq_few_order_of(src0->type) == MMQ_FEW_ORDER_NATURAL;
++}
++
++void ggml_cuda_mul_mat_q_direct(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n, const int4 * src1_q) {
+     const ggml_tensor * src1 = nodes[0]->src[1];
+     const int64_t k      = src1->ne[0];
+     const int     nunits = k/QK_K;
+@@ -2313,16 +2320,19 @@ void ggml_cuda_mul_mat_q_direct(ggml_backend_cuda_context & ctx, ggml_tensor * c
+     args.parts  = (float4 *) ((unsigned int *) ctx.mmq_stream_buf + MMQ_STREAM_NTILES);
+ 
+     cudaStream_t stream = ctx.stream();
+-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(nunits)*ncg*MMQ_FEW_Q8_1_INT4);
+-    const int64_t stride = src1->nb[1]/src1->nb[0];
+-    quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(GGML_TYPE_IQ2_XS), mmq_few_order_of(GGML_TYPE_IQ2_XS),
+-        k, stride, stride*ncols, stride*ncols, ncols, 1, 1, stream);
++    ggml_cuda_pool_alloc<int4> buf(ctx.pool());
++    if (!src1_q) {
++        const int64_t stride = src1->nb[1]/src1->nb[0];
++        src1_q = buf.alloc(int64_t(nunits)*ncg*MMQ_FEW_Q8_1_INT4);
++        quantize_mmq_few_q8_1_cuda(src1->data, src1->type, buf.get(), mmq_few_ds_layout(GGML_TYPE_IQ2_XS), mmq_few_order_of(GGML_TYPE_IQ2_XS),
++            k, stride, stride*ncols, stride*ncols, ncols, 1, 1, stream);
++    }
+ 
+     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+     const dim3 block_nums(std::max<int64_t>(1, std::min<int64_t>(nsm*MMQ_STREAM_BLOCKS, int64_t(ntiles)*args.nsteps/MMQ_FEW_NWARPS)), 1, 1);
+     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
+     for (int col0 = 0; col0 < ncols; col0 += MMQ_DIRECT_MAX_NCG*MMQ_FEW_NCOLS) {
+-        args.y     = src1_q.get() + (col0/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
++        args.y     = src1_q + (col0/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
+         args.ncols = std::min(ncols - col0, MMQ_DIRECT_MAX_NCG*MMQ_FEW_NCOLS);
+         for (int i = 0; i < n; ++i) {
+             args.mat[i].dst = (float *) nodes[i]->data + int64_t(col0)*args.mat[i].stride_col_dst;
+@@ -2337,7 +2347,7 @@ void ggml_cuda_mul_mat_q_direct(ggml_backend_cuda_context & ctx, ggml_tensor * c
+ }
+ 
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-        const ggml_cuda_mm_fusion_args_host * fusion) {
++        const ggml_cuda_mm_fusion_args_host * fusion, const int4 * src1_q_in) {
+     GGML_TENSOR_BINARY_OP_LOCALS;
+ 
+     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+@@ -2368,27 +2378,26 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor
+ 
+     if (ctx.mmq_stream_buf && mmq_stream_use(src0, src1, ids, cc)) {
+         GGML_ASSERT(!fusion && ctx.curr_stream_no == 0);
+-        ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(nunits)*ncg*MMQ_FEW_Q8_1_INT4);
+-        static const int dev_skip = getenv("GGML_CUDA_DEV_SKIP") ? atoi(getenv("GGML_CUDA_DEV_SKIP")) : 0; // [DEV] 1: no mat-mul, 2: no mat-mul and quantization, 3: no quantization
+-        if (dev_skip < 2) {
+-        quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), mmq_few_order_of(src0->type),
+-            ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, 1, 1, stream);
+-        }
+-        if (dev_skip == 1 || dev_skip == 2) {
+-            return;
++        ggml_cuda_pool_alloc<int4> buf(ctx.pool());
++        const int4 * src1_q = src1_q_in;
++        if (!src1_q) {
++            src1_q = buf.alloc(int64_t(nunits)*ncg*MMQ_FEW_Q8_1_INT4);
++            quantize_mmq_few_q8_1_cuda(src1->data, src1->type, buf.get(), mmq_few_ds_layout(src0->type), mmq_few_order_of(src0->type),
++                ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, 1, 1, stream);
+         }
+         switch (src0->type) {
+-            case GGML_TYPE_Q2_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q2_K>  (src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
+-            case GGML_TYPE_Q3_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q3_K>  (src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
+-            case GGML_TYPE_Q4_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q4_K>  (src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
+-            case GGML_TYPE_IQ2_XS: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ2_XS>(src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
+-            case GGML_TYPE_IQ3_S:  launch_mul_mat_q_stream_passes<GGML_TYPE_IQ3_S> (src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
+-            case GGML_TYPE_IQ4_NL: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ4_NL>(src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
+-            case GGML_TYPE_IQ4_XS: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ4_XS>(src0, dst, src1_q.get(), ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_Q2_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q2_K>  (src0, dst, src1_q, ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_Q3_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q3_K>  (src0, dst, src1_q, ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_Q4_K:   launch_mul_mat_q_stream_passes<GGML_TYPE_Q4_K>  (src0, dst, src1_q, ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_IQ2_XS: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ2_XS>(src0, dst, src1_q, ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_IQ3_S:  launch_mul_mat_q_stream_passes<GGML_TYPE_IQ3_S> (src0, dst, src1_q, ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_IQ4_NL: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ4_NL>(src0, dst, src1_q, ctx.mmq_stream_buf, stream); break;
++            case GGML_TYPE_IQ4_XS: launch_mul_mat_q_stream_passes<GGML_TYPE_IQ4_XS>(src0, dst, src1_q, ctx.mmq_stream_buf, stream); break;
+             default:               GGML_ABORT("fatal error");
+         }
+         return;
+     }
++    GGML_ASSERT(!src1_q_in);
+     const bool fp4   = !ids && mmq_few_use_fp4(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
+ 
+     if (src0->type == GGML_TYPE_F8_E4M3) {
+@@ -2606,8 +2615,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+ #else // !defined(GGML_USE_MUSA)
+ 
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-        const ggml_cuda_mm_fusion_args_host * fusion) {
+-    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst, fusion);
++        const ggml_cuda_mm_fusion_args_host * fusion, const int4 * src1_q_in) {
++    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst, fusion, src1_q_in);
+     GGML_ABORT("few-row MMQ is not supported on MUSA");
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmq-few.cuh b/ggml/src/ggml-cuda/mmq-few.cuh
+index f905aa6..a3ab79c 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cuh
++++ b/ggml/src/ggml-cuda/mmq-few.cuh
+@@ -9,7 +9,11 @@ void ggml_cuda_repack_weights(ggml_backend_cuda_context & ctx, const ggml_cgraph
+ 
+ // n (up to MMQ_DIRECT_NMAT) MUL_MAT nodes with repacked src0 and the same src1 and src0->ne[0]
+ static constexpr int MMQ_DIRECT_NMAT = 4;
+-void ggml_cuda_mul_mat_q_direct(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n);
++// src1_q: src1 is already quantized (quantize_mmq_few_dst::q_d4), else this quantizes it
++void ggml_cuda_mul_mat_q_direct(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n, const int4 * src1_q = nullptr);
++
++// whether ggml_cuda_mul_mat_q_few can take quantize_mmq_few_dst::q_ds4 as src1_q for this MUL_MAT
++bool ggml_cuda_mmq_few_takes_q_ds4(const ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+ 
+ // bytes of ggml_backend_cuda_context::mmq_stream_buf, which has to be zero at the start (0: not used on this device)
+ size_t ggml_cuda_mmq_stream_buf_size(int device);
+@@ -18,4 +22,4 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+ 
+ // fusion: only the scalar weight scale of an NVFP4 or F8_E4M3 src0 (x_scale) and the requested src1 precision of the MUL_MAT, applied in the write-back.
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-        const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
++        const ggml_cuda_mm_fusion_args_host * fusion = nullptr, const int4 * src1_q = nullptr);
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 3a67a81..64f6bf2 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -809,6 +809,135 @@ static __global__ void quantize_mmq_few_q8_1(
+     quantize_mmq_few_store<ds_layout, false, order == MMQ_FEW_ORDER_ENTRY8>(xi, yg, i0 % QK_K, g);
+ }
+ 
++// xi: the values [i0, i0 + 4) of row row of dst.y. The 8 threads of a sub-block of 32 values have to call this together.
++static __device__ __forceinline__ void quantize_mmq_few_store_dst(const quantize_mmq_few_dst & dst, const float4 xi, const int i0, const int row) {
++    const int     ncg    = (dst.nrows + MMQ_FEW_NCOLS - 1)/MMQ_FEW_NCOLS;
++    const int64_t offset = (int64_t(i0/QK_K)*ncg + row/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
++    quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_D4, false, true>(xi, dst.q_d4 + offset, i0 % QK_K, row % MMQ_FEW_NCOLS);
++    if (dst.q_ds4) {
++        quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_DS4, false, false>(xi, dst.q_ds4 + offset, i0 % QK_K, row % MMQ_FEW_NCOLS);
++    }
++}
++
++// One CUDA block per row, the rows beyond nrows are zero. The sums are added up in the order of rms_norm_f32.
++template <bool has_res>
++static __global__ void quantize_mmq_few_norm(const quantize_mmq_few_norm_src src, const quantize_mmq_few_dst dst) {
++    constexpr int block_size = 1024;
++    constexpr int vpt        = QUANTIZE_MMQ_FEW_NORM_MAX_NCOLS/4/block_size;
++    __shared__ float s_sum[2][block_size/WARP_SIZE];
++
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int n4  = dst.ncols/4;
++
++    float4 v[vpt];
++#pragma unroll
++    for (int k = 0; k < vpt; ++k) {
++        v[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    }
++    auto sum_sqr = [&]() {
++        float sum = 0.0f;
++#pragma unroll
++        for (int k = 0; k < vpt; ++k) {
++            sum += v[k].x*v[k].x + v[k].y*v[k].y + v[k].z*v[k].z + v[k].w*v[k].w;
++        }
++        return sum;
++    };
++    auto scale_by = [&](const float scale, const float * w) {
++#pragma unroll
++        for (int k = 0; k < vpt; ++k) {
++            const int i = tid + k*block_size;
++            if (i < n4) {
++                const float4 m = ((const float4 *) w)[i];
++                v[k] = make_float4(scale*v[k].x*m.x, scale*v[k].y*m.y, scale*v[k].z*m.z, scale*v[k].w*m.w);
++            }
++        }
++    };
++
++    if (row < dst.nrows) {
++        const int64_t i_row = int64_t(row)*n4;
++#pragma unroll
++        for (int k = 0; k < vpt; ++k) {
++            const int i = tid + k*block_size;
++            if (i < n4) {
++                v[k] = ((const float4 *) src.x)[i_row + i];
++            }
++        }
++        if constexpr (has_res) {
++            scale_by(rsqrtf(block_reduce<block_reduce_method::SUM, block_size>(sum_sqr(), s_sum[0])/dst.ncols + src.eps_res), src.w_res);
++#pragma unroll
++            for (int k = 0; k < vpt; ++k) {
++                const int i = tid + k*block_size;
++                if (i < n4) {
++                    const float4 a = ((const float4 *) src.res)[i_row + i];
++                    v[k] = make_float4(v[k].x + a.x, v[k].y + a.y, v[k].z + a.z, v[k].w + a.w);
++                    ((float4 *) src.sum)[i_row + i] = v[k];
++                }
++            }
++        }
++        scale_by(rsqrtf(block_reduce<block_reduce_method::SUM, block_size>(sum_sqr(), s_sum[1])/dst.ncols + src.eps), src.w);
++        if (dst.y) {
++#pragma unroll
++            for (int k = 0; k < vpt; ++k) {
++                const int i = tid + k*block_size;
++                if (i < n4) {
++                    ((float4 *) dst.y)[i_row + i] = v[k];
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int k = 0; k < vpt; ++k) {
++        const int i = tid + k*block_size;
++        if (i < n4) { // the same for a whole warp
++            quantize_mmq_few_store_dst(dst, v[k], 4*i, row);
++        }
++    }
++}
++
++void quantize_mmq_few_norm_cuda(const quantize_mmq_few_norm_src & src, const quantize_mmq_few_dst & dst, cudaStream_t stream) {
++    GGML_ASSERT(dst.ncols % QK_K == 0 && dst.ncols <= QUANTIZE_MMQ_FEW_NORM_MAX_NCOLS);
++    const dim3 num_blocks(GGML_PAD(dst.nrows, MMQ_FEW_NCOLS), 1, 1);
++    if (src.res) {
++        quantize_mmq_few_norm<true><<<num_blocks, 1024, 0, stream>>>(src, dst);
++    } else {
++        quantize_mmq_few_norm<false><<<num_blocks, 1024, 0, stream>>>(src, dst);
++    }
++}
++
++template <bool sigmoid>
++static __global__ void quantize_mmq_few_gated(const float * x, const float * g, const quantize_mmq_few_dst dst) {
++    const int row = blockIdx.x;
++    const int i0  = (blockDim.x*blockIdx.y + threadIdx.x)*4;
++    if (i0 >= dst.ncols) {
++        return;
++    }
++    float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    if (row < dst.nrows) {
++        const int64_t i  = int64_t(row)*(dst.ncols/4) + i0/4;
++        const float4  xi = ((const float4 *) x)[i];
++        const float4  gi = ((const float4 *) g)[i];
++        auto act = [](const float v) { // op_sigmoid and op_silu of unary.cu
++            return sigmoid ? 1.0f / (1.0f + expf(-v)) : v / (1.0f + expf(-v));
++        };
++        r = make_float4(act(xi.x)*gi.x, act(xi.y)*gi.y, act(xi.z)*gi.z, act(xi.w)*gi.w);
++        if (dst.y) {
++            ((float4 *) dst.y)[i] = r;
++        }
++    }
++    quantize_mmq_few_store_dst(dst, r, i0, row);
++}
++
++void quantize_mmq_few_gated_cuda(const float * x, const float * g, const bool sigmoid, const quantize_mmq_few_dst & dst, cudaStream_t stream) {
++    GGML_ASSERT(dst.ncols % QK_K == 0);
++    const dim3 num_blocks(GGML_PAD(dst.nrows, MMQ_FEW_NCOLS), (dst.ncols + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1)/(4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ), 1);
++    if (sigmoid) {
++        quantize_mmq_few_gated<true><<<num_blocks, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(x, g, dst);
++    } else {
++        quantize_mmq_few_gated<false><<<num_blocks, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(x, g, dst);
++    }
++}
++
+ // MUL_MAT_ID: block x is the (token, slot) entry, ids are as in mm_ids_helper. Each block finds the pair of its entry in shared memory, block (0, 0) also writes all pairs.
+ // A skipped slot has no pair, its dst row is zeroed here.
+ // Entry rank r = number of earlier tokens with the same expert, pair = first pair of the expert + r/MMQ_FEW_NCOLS, column = r % MMQ_FEW_NCOLS.
+diff --git a/ggml/src/ggml-cuda/quantize.cuh b/ggml/src/ggml-cuda/quantize.cuh
+index 1bff1c8..97d304b 100644
+--- a/ggml/src/ggml-cuda/quantize.cuh
++++ b/ggml/src/ggml-cuda/quantize.cuh
+@@ -41,6 +41,31 @@ void quantize_mmq_few_q8_1_cuda(
+         const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, mmq_few_order order, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+ 
++// The same src1 straight from the op that computes it, a 2D tensor y of nrows contiguous rows. y can be nullptr: only the quantized values are needed.
++struct quantize_mmq_few_dst {
++    float * y;
++    int4  * q_d4;  // D4, MMQ_FEW_ORDER_ENTRY8 (IQ2_XS)
++    int4  * q_ds4; // DS4, MMQ_FEW_ORDER_NATURAL (Q4_K), can be nullptr
++    int     ncols; // a multiple of 256
++    int     nrows;
++};
++
++// y = rms_norm(x, eps)*w, or with res: sum = rms_norm(x, eps_res)*w_res + res, y = rms_norm(sum, eps)*w
++struct quantize_mmq_few_norm_src {
++    const float * x;
++    const float * w_res;
++    const float * res;
++    float       * sum;
++    float         eps_res;
++    const float * w;
++    float         eps;
++};
++static constexpr int QUANTIZE_MMQ_FEW_NORM_MAX_NCOLS = 8192;
++void quantize_mmq_few_norm_cuda(const quantize_mmq_few_norm_src & src, const quantize_mmq_few_dst & dst, cudaStream_t stream);
++
++// y = sigmoid(x)*g or silu(x)*g
++void quantize_mmq_few_gated_cuda(const float * x, const float * g, bool sigmoid, const quantize_mmq_few_dst & dst, cudaStream_t stream);
++
+ // src1 of the few-row MMQ for NVFP4 src0 with 4-bit src1 (Blackwell), quantized like quantize_mmq_nvfp4: a float scale per column, E2M1 values with a UE4M3 scale per 16 values.
+ // A 64 value block has the block_nvfp4 layout: 8 ints of packed values and an int of 4 scales. The values of int i are k = 8i .. 8i + 7 of the m16n8k64 MMA.
+ // Per channel, 256 values and column group:
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index a287cc3..8f4d355 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -7364,6 +7364,75 @@ struct test_mul_mat_group : public test_case {
+     }
+ };
+ 
++// Mat-muls of weights together with the op that computes their src1. A backend can quantize src1 in that op.
++struct test_mul_mat_src1_op : public test_case {
++    const std::string op;    // norm, add_norm, sigmoid, swiglu
++    const int64_t m;         // rows of the 2 IQ2_XS matrices
++    const int64_t n;
++    const int64_t k;
++    const bool    with_q4_k; // a third matrix with another type
++    const bool    keep;      // src1 is also needed as it is
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MUL_MAT_SRC1_OP";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR6(op, m, n, k, with_q4_k, keep);
++    }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    bool use_weight_context() override { return true; }
++
++    test_mul_mat_src1_op(std::string op, int64_t m, int64_t n, int64_t k, bool with_q4_k, bool keep) : op(op), m(m), n(n), k(k), with_q4_k(with_q4_k), keep(keep) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        return build_graph(ctx, ctx);
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
++        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
++        ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
++        ggml_tensor * w0 = ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, k);
++        ggml_tensor * w1 = ggml_new_tensor_1d(ctx_weights, GGML_TYPE_F32, k);
++        ggml_tensor * sum = nullptr;
++        ggml_tensor * b   = nullptr;
++        if (op == "norm") {
++            b = ggml_mul(ctx, ggml_rms_norm(ctx, x0, 1e-5f), w0);
++        } else if (op == "add_norm") {
++            sum = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x0, 1e-8f), w0), x1);
++            b   = ggml_mul(ctx, ggml_rms_norm(ctx, sum, 1e-5f), w1);
++        } else if (op == "sigmoid") {
++            b = ggml_mul(ctx, x1, ggml_sigmoid(ctx, x0));
++        } else {
++            b = ggml_swiglu_split(ctx, x0, x1);
++        }
++        ggml_set_name(b, "b");
++        std::vector<ggml_tensor *> outs;
++        for (int i = 0; i < 2 + with_q4_k; ++i) {
++            outs.push_back(ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx_weights, i < 2 ? GGML_TYPE_IQ2_XS : GGML_TYPE_Q4_K, k, m), b));
++        }
++        if (sum) {
++            outs.push_back(sum);
++        }
++        if (keep) {
++            outs.push_back(ggml_scale(ctx, b, 2.0f));
++        }
++        ggml_tensor * out = outs.back();
++        for (int i = (int) outs.size() - 2; i >= 0; --i) {
++            out = ggml_concat(ctx, outs[i], out, 0);
++        }
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = false) {
+ 
+     std::random_device rd;
+@@ -14841,6 +14910,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+     test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_IQ2_XS, {19968, 19968, 0, 0}, 5, 6656));
+ 
++    for (const char * op : {"norm", "add_norm", "sigmoid", "swiglu"}) {
++        for (int64_t n : {1, 5, 8, 13, 16, 40}) {
++            for (int64_t k : {2048, 6656}) {
++                test_cases.emplace_back(new test_mul_mat_src1_op(op, 256, n, k, false, false));
++                test_cases.emplace_back(new test_mul_mat_src1_op(op, 256, n, k, true,  false));
++                test_cases.emplace_back(new test_mul_mat_src1_op(op, 256, n, k, true,  true));
++            }
++        }
++    }
++    test_cases.emplace_back(new test_mul_mat_src1_op("swiglu", 6656, 8, 19968, false, false));
++
+     // The SYCL backend picks between one and two output rows per subgroup by row count when there
+     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
+     // sides of that boundary, including an odd row count above it for the row-pair tail.
+-- 
+2.56.1.windows.2
+

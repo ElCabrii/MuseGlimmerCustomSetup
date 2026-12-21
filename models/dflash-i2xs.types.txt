@@ -1,0 +1,16 @@
+== dflash-i2xs.gguf
+fc.weight                                IQ3_S    (33280, 6656)      x  1      90.8 MiB
+selector_hidden.weight                   Q4_K     (6656, 256)        x  1       0.9 MiB
+selector_predecessor.weight              Q4_K     (256, 202048)      x  1      27.7 MiB
+selector_successor.weight                Q4_K     (256, 202048)      x  1      27.7 MiB
+blk.attn_conv_base                       F32      (6656, 2, 2)       x  5       0.5 MiB
+blk.attn_conv_proj.weight                IQ3_S    (6656, 1664)       x  5      22.7 MiB
+blk.attn_k.weight                        IQ4_XS   (6656, 1024)       x  5      17.3 MiB
+blk.attn_output.weight                   IQ3_S    (4096, 6656)       x  5      55.9 MiB
+blk.attn_q.weight                        IQ3_S    (6656, 4096)       x  5      55.9 MiB
+blk.attn_v.weight                        IQ4_XS   (6656, 1024)       x  5      17.3 MiB
+blk.ffn_conv_base                        F32      (6656, 2, 2)       x  5       0.5 MiB
+blk.ffn_conv_proj.weight                 IQ3_S    (6656, 1664)       x  5      22.7 MiB
+blk.ffn_down.weight                      IQ2_XS   (19968, 6656)      x  5     183.2 MiB
+blk.ffn_gate.weight                      IQ2_XS   (6656, 19968)      x  5     183.2 MiB
+blk.ffn_up.weight                        IQ2_XS   (6656, 19968)      x  5     146.6 MiB

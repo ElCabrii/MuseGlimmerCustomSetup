@@ -1,0 +1,221 @@
+From 0d0a38537a4470a58ea37933b4d1aa66be1d7fd2 Mon Sep 17 00:00:00 2001
+From: ElCabrii <144121693+ElCabrii@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:39:56 +0100
+Subject: [PATCH 3/7] draft imatrix collector, periodic profiler
+
+---
+ common/speculative.cpp          | 108 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu |  32 +++++++---
+ 2 files changed, 133 insertions(+), 7 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 93513c9..981637e 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -3,6 +3,7 @@
+ #include "common.h"
+ #include "ggml.h"
+ #include "ggml-cpp.h"
++#include "gguf.h"
+ #include "llama.h"
+ #include "log.h"
+ #include "ngram-cache.h"
+@@ -3260,6 +3261,108 @@ struct common_speculative_init_result::impl {
+     llama_context_ptr context;
+ };
+ 
++// env LLAMA_DFLASH_IMATRIX=FILE: collect the importance matrix of a block draft model while it drafts
++// llama-imatrix can not do it, these models only run next to their target. FILE is a GGUF imatrix for llama-quantize.
++struct draft_imatrix {
++    struct entry {
++        std::vector<float> sum;
++        std::vector<float> sum2;
++        int64_t            n = 0;
++    };
++
++    std::map<std::string, entry> entries;
++    std::vector<uint8_t>         buf;
++    std::string                  fname;
++    int64_t                      n_drafts = 0;
++
++    static draft_imatrix * get() {
++        static draft_imatrix * p = [] {
++            const char * env = getenv("LLAMA_DFLASH_IMATRIX");
++            draft_imatrix * r = env ? new draft_imatrix() : nullptr;
++            if (r) {
++                r->fname = env;
++            }
++            return r;
++        }();
++        return p;
++    }
++
++    static bool eval(ggml_tensor * t, bool ask, void * data) {
++        // the lm head is the target's
++        const std::string name = t->op == GGML_OP_MUL_MAT ? t->src[0]->name : "";
++        const bool use = string_ends_with(name, ".weight") && name != "output.weight" && t->src[1]->type == GGML_TYPE_F32;
++        if (ask) {
++            return use;
++        }
++        if (use) {
++            ((draft_imatrix *) data)->add(name, t->src[1]);
++        }
++        return true;
++    }
++
++    void add(const std::string & name, const ggml_tensor * x) {
++        buf.resize(ggml_nbytes(x));
++        ggml_backend_tensor_get(x, buf.data(), 0, buf.size());
++
++        const int64_t ne0 = x->ne[0];
++        entry & e = entries[name];
++        e.sum .resize(ne0);
++        e.sum2.resize(ne0);
++        for (int64_t i3 = 0; i3 < x->ne[3]; ++i3) {
++            for (int64_t i2 = 0; i2 < x->ne[2]; ++i2) {
++                for (int64_t i1 = 0; i1 < x->ne[1]; ++i1) {
++                    const float * row = (const float *) (buf.data() + i1*x->nb[1] + i2*x->nb[2] + i3*x->nb[3]);
++                    for (int64_t i = 0; i < ne0; ++i) {
++                        e.sum [i] += row[i];
++                        e.sum2[i] += row[i]*row[i];
++                    }
++                    e.n++;
++                }
++            }
++        }
++
++        // this one runs once per draft
++        if (name == "selector_hidden.weight" && ++n_drafts % 250 == 0) {
++            save();
++        }
++    }
++
++    void save() const {
++        size_t size = 0;
++        for (const auto & [name, e] : entries) {
++            size += 3*ggml_tensor_overhead() + 2*GGML_PAD(e.sum.size()*sizeof(float), GGML_MEM_ALIGN) + GGML_MEM_ALIGN;
++        }
++        ggml_context_ptr ctx { ggml_init({ size, nullptr, false }) };
++        gguf_context_ptr out { gguf_init_empty() };
++
++        const char * dataset = "drafts";
++        gguf_set_val_str(out.get(), "general.type",        "imatrix");
++        gguf_set_arr_str(out.get(), "imatrix.datasets",    &dataset, 1);
++        gguf_set_val_u32(out.get(), "imatrix.chunk_count", (uint32_t) n_drafts);
++        gguf_set_val_u32(out.get(), "imatrix.chunk_size",  1);
++
++        for (const auto & [name, e] : entries) {
++            ggml_tensor * sum2 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, e.sum.size(), 1);
++            ggml_tensor * sum  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, e.sum.size(), 1);
++            ggml_tensor * n    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 1, 1);
++            ggml_format_name(sum2, "%s.in_sum2", name.c_str());
++            ggml_format_name(sum,  "%s.in_sum",  name.c_str());
++            ggml_format_name(n,    "%s.counts",  name.c_str());
++            memcpy(sum2->data, e.sum2.data(), ggml_nbytes(sum2));
++            memcpy(sum ->data, e.sum .data(), ggml_nbytes(sum));
++            *(float *) n->data = (float) e.n;
++            gguf_add_tensor(out.get(), sum2);
++            gguf_add_tensor(out.get(), sum);
++            gguf_add_tensor(out.get(), n);
++        }
++        // the server is usually killed, so never leave a half-written file
++        gguf_write_to_file(out.get(), (fname + ".tmp").c_str(), false);
++        std::remove(fname.c_str());
++        std::rename((fname + ".tmp").c_str(), fname.c_str());
++        LOG_INF("%s: %d tensors, %d drafts -> %s\n", __func__, (int) entries.size(), (int) n_drafts, fname.c_str());
++    }
++};
++
+ common_speculative_init_result::common_speculative_init_result(
+     common_params & params,
+       llama_model * model_tgt,
+@@ -3285,6 +3388,11 @@ common_speculative_init_result::common_speculative_init_result(
+     cparams.n_rs_seq  = 0;
+     cparams.ctx_other = ctx_tgt;
+ 
++    if (has_draft && draft_imatrix::get()) {
++        cparams.cb_eval           = draft_imatrix::eval;
++        cparams.cb_eval_user_data = draft_imatrix::get();
++    }
++
+     std::string model_path;
+     if (has_draft) {
+         model_path = params.speculative.draft.mparams.path;
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f426bf9..f2d7b3d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3312,9 +3312,10 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ struct ggml_cuda_prof {
+     std::vector<cudaEvent_t> ev;
+     std::vector<std::string> key;
+-    std::map<std::string, std::pair<double, int64_t>> acc;
+-    size_t  n      = 0;
+-    int64_t graphs = 0;
++    std::map<std::string, std::pair<double, int64_t>> acc_g[2]; // target graphs, draft graphs
++    int64_t graphs_g[2] = {};
++    int64_t total = 0;
++    size_t  n     = 0;
+ 
+     static ggml_cuda_prof * get() {
+         static ggml_cuda_prof * p = [] {
+@@ -3355,8 +3356,10 @@ struct ggml_cuda_prof {
+         return s;
+     }
+ 
+-    void finish(cudaStream_t s) {
++    void finish(cudaStream_t s, const ggml_cgraph * g) {
+         CUDA_CHECK(cudaStreamSynchronize(s));
++        const int d = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(g)) < 1200;
++        auto & acc = acc_g[d];
+         for (size_t i = 1; i < n; ++i) {
+             float ms = 0.0f;
+             CUDA_CHECK(cudaEventElapsedTime(&ms, ev[i - 1], ev[i]));
+@@ -3365,10 +3368,25 @@ struct ggml_cuda_prof {
+             a.second++;
+         }
+         n = 0;
+-        graphs++;
++        graphs_g[d]++;
++        const int every = atoi(getenv("GGML_CUDA_PROF"));
++        if (every > 1 && ++total % every == 0) {
++            print();
++        }
+     }
+ 
+     void print() {
++        for (int d = 0; d < 2; ++d) {
++            print(d ? "draft" : "target", acc_g[d], graphs_g[d]);
++            acc_g[d].clear();
++            graphs_g[d] = 0;
++        }
++    }
++
++    static void print(const char * what, const std::map<std::string, std::pair<double, int64_t>> & acc, int64_t graphs) {
++        if (graphs == 0) {
++            return;
++        }
+         std::vector<std::pair<double, std::string>> v;
+         double sum = 0.0;
+         for (auto & [k, a] : acc) {
+@@ -3378,7 +3396,7 @@ struct ggml_cuda_prof {
+             sum += a.first;
+         }
+         std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+-        fprintf(stderr, "[prof] %lld graphs, %.3f ms/graph on the GPU\n", (long long) graphs, sum/graphs);
++        fprintf(stderr, "[prof] %s: %lld graphs, %.3f ms/graph on the GPU\n", what, (long long) graphs, sum/graphs);
+         for (auto & e : v) {
+             fprintf(stderr, "[prof] %s\n", e.second.c_str());
+         }
+@@ -3602,7 +3620,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
+             if (prof) {
+-                prof->finish(cuda_ctx->stream());
++                prof->finish(cuda_ctx->stream(), cgraph);
+             }
+         }
+ 
+-- 
+2.56.1.windows.2
+

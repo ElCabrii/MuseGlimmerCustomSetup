@@ -1,0 +1,16 @@
+== Muse-IQ2_XS-out4.gguf
+output.weight                            IQ4_XS   (6656, 202048)     x  1     681.3 MiB
+token_embd.weight                        Q2_K     (6656, 202048)     x  1     420.8 MiB
+blk.attn_gate.weight                     IQ2_XS   (6656, 4096)       x 52     390.8 MiB
+blk.attn_k.weight                        IQ2_XS   (6656, 256)        x 52      24.4 MiB
+blk.attn_norm.weight                     F32      (6656,)            x 52       1.3 MiB
+blk.attn_output.weight                   IQ2_XS   (4096, 6656)       x 52     390.8 MiB
+blk.attn_q.weight                        IQ2_XS   (6656, 4096)       x 52     390.8 MiB
+blk.attn_v.weight                        Q4_K     (6656, 256)        x 52      47.5 MiB
+blk.ffn_down.weight                      Q2_K     (19968, 6656)      x  6     249.5 MiB
+blk.ffn_gate.weight                      IQ2_XS   (6656, 19968)      x 52    1905.2 MiB
+blk.ffn_norm.weight                      F32      (6656,)            x 52       1.3 MiB
+blk.ffn_up.weight                        IQ2_XS   (6656, 19968)      x 52    1905.2 MiB
+blk.post_attention_norm.weight           F32      (6656,)            x 52       1.3 MiB
+blk.post_ffw_norm.weight                 F32      (6656,)            x 52       1.3 MiB
+blk.ffn_down.weight                      IQ2_XS   (19968, 6656)      x 46    1685.4 MiB

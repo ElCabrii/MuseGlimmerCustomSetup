@@ -1,0 +1,4 @@
+# Muse Glimmer turn format without tools: optional private reasoning, then exactly one message to the user.
+# Starts after the template's "<|start|>assistant". Heavily compressed builds garble these headers without it.
+root ::= (" to=self" <|message|> text <|start|> "assistant")? " to=user" <|message|> text
+text ::= !<[200022,200023]>+
